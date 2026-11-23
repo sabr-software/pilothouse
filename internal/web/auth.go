@@ -8,16 +8,18 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/version"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/version"
 )
 
 const (
@@ -31,12 +33,17 @@ const (
 // auth requires a valid device cookie and puts the device in the context.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if linkedCall(r) && deviceOf(r) != nil { // set by handleLinked
+			next(w, r)
+			return
+		}
 		d := s.authenticate(r)
 		if d == nil {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "this device is not paired (run `pilothouse pair`)")
 			return
 		}
 		s.touch(r.Context(), d.ID)
+		s.noteBrowser(r)
 		next(w, r.WithContext(context.WithValue(r.Context(), ctxDevice, d)))
 	}
 }
@@ -119,18 +126,25 @@ func cleanName(n string) string {
 	return strings.TrimSpace(n)
 }
 
-// clientKey identifies the caller for rate limiting. Tailscale Serve puts
-// the tailnet peer address in X-Forwarded-For; only loopback peers (that
-// is, the proxy) are trusted to set it.
+// clientKey identifies the caller for rate limiting. A proxy on this
+// computer (Tailscale Serve, a tunnel) puts the caller's address in
+// X-Forwarded-For; only loopback peers (that is, the proxy) are trusted to
+// set it. Proxies that append keep whatever the caller sent in front, so
+// only the last address, the one the proxy wrote itself, counts.
 func clientKey(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			return strings.TrimSpace(first)
+		if vals := r.Header.Values("X-Forwarded-For"); len(vals) > 0 {
+			last := vals[len(vals)-1]
+			if i := strings.LastIndexByte(last, ','); i >= 0 {
+				last = last[i+1:]
+			}
+			if fwd := net.ParseIP(strings.TrimSpace(last)); fwd != nil {
+				return fwd.String()
+			}
 		}
 	}
 	return host
@@ -213,12 +227,31 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteStrictMode,
 	})
 	writeJSON(w, http.StatusOK, s.me(d))
+	// Pairing again from a signed-in browser (its key was lost) replaces
+	// the old device. Revoke it only after the new cookie has gone out, so
+	// the app's live stream reconnects as the new device.
+	if old := s.authenticate(r); old != nil {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// It is the same browser, so its notifications carry over; revoke
+		// would otherwise delete them and the phone would go quiet.
+		ctx := context.WithoutCancel(r.Context())
+		if _, err := s.d.DB.ExecContext(ctx, `UPDATE web_push_subs SET device_id = ? WHERE device_id = ?`, id, old.ID); err != nil {
+			s.log.Warn("move push subscriptions", "device", old.ID, "err", err)
+		}
+		if err := s.revoke(ctx, old.ID); err != nil {
+			s.log.Warn("revoke replaced device", "device", old.ID, "err", err)
+		} else {
+			s.log.Info("device replaced", "old", old.ID, "new", id)
+		}
+	}
 }
 
 func (s *Server) me(d *deviceRow) meResponse {
 	return meResponse{
 		Device:    d.Device,
-		Machine:   machineName(),
+		Machine:   s.machineName(),
 		Version:   version.Version,
 		VAPIDKey:  s.vapid.Public,
 		BaseURL:   s.BaseURL(),
@@ -226,17 +259,23 @@ func (s *Server) me(d *deviceRow) meResponse {
 	}
 }
 
-func machineName() string {
-	h, err := os.Hostname()
-	if err != nil {
-		return "this computer"
-	}
-	h, _, _ = strings.Cut(h, ".")
-	return h
-}
+// machineName is the name the daemon reports everywhere else: config
+// `machine`, then $PILOTHOUSE_MACHINE, then the host name.
+func (s *Server) machineName() string { return config.MachineName(s.d.Config) }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.me(deviceOf(r)))
+}
+
+// handleCheck verifies a signed no-op: the app proves its key, clock and
+// cookie all work before you need them (after pairing, in Settings).
+func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
+	d := deviceOf(r)
+	var b struct{}
+	if !s.readSigned(w, r, ActionCheck, d.ID, &b) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device": d.ID, "fingerprint": d.Fingerprint})
 }
 
 func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
@@ -288,6 +327,9 @@ func (s *Server) revoke(ctx context.Context, id string) error {
 	if _, err := s.d.DB.ExecContext(ctx, `DELETE FROM web_push_subs WHERE device_id = ?`, id); err != nil {
 		return err
 	}
+	if _, err := s.d.DB.ExecContext(ctx, `DELETE FROM web_passkeys WHERE device_id = ?`, id); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	for _, cancel := range s.streams[id] {
 		cancel()
@@ -327,6 +369,11 @@ func (s *Server) LocalRoutes() map[string]http.Handler {
 		"POST /v1/login-link":     http.HandlerFunc(s.handleLocalLogin),
 		"GET /v1/devices":         http.HandlerFunc(s.handleLocalDevices),
 		"DELETE /v1/devices/{id}": http.HandlerFunc(s.handleLocalRevoke),
+		"POST /v1/link/code":      http.HandlerFunc(s.handleLocalLinkCode),
+		"POST /v1/link/join":      http.HandlerFunc(s.handleLocalLinkJoin),
+		"GET /v1/link":            http.HandlerFunc(s.handleLocalLinkStatus),
+		"POST /v1/link/trust":     http.HandlerFunc(s.handleLocalLinkTrust),
+		"DELETE /v1/link/{id}":    http.HandlerFunc(s.handleLocalLinkRemove),
 	}
 }
 
@@ -341,6 +388,9 @@ func (s *Server) guard(h http.Handler) http.Handler {
 }
 
 func (s *Server) handleLocalPair(w http.ResponseWriter, r *http.Request) {
+	if s.refuseWithoutWeb(w) {
+		return
+	}
 	code, exp, err := s.createCode(r.Context(), "pair", pairTTL)
 	if err != nil {
 		s.writeCoreErr(w, err)
@@ -354,9 +404,33 @@ func (s *Server) handleLocalPair(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SetWebDown records that this daemon couldn't start its web app. A code
+// from it could never be redeemed: whatever answers on that port isn't this
+// daemon (another Pilothouse, usually), so it refuses to hand one out.
+func (s *Server) SetWebDown(addr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.webDown = addr
+}
+
+func (s *Server) refuseWithoutWeb(w http.ResponseWriter) bool {
+	s.mu.Lock()
+	addr := s.webDown
+	s.mu.Unlock()
+	if addr == "" {
+		return false
+	}
+	writeErr(w, http.StatusServiceUnavailable, "web_down", fmt.Sprintf("this Pilothouse can't pair anything: its web app didn't start because %s is already in use, "+
+		"most likely by another Pilothouse. Its home is %s. Open a new terminal window and try there", addr, paths.Home()))
+	return true
+}
+
 // handleLocalLogin issues a login link for a browser on this machine, so
 // it always uses the loopback URL.
 func (s *Server) handleLocalLogin(w http.ResponseWriter, r *http.Request) {
+	if s.refuseWithoutWeb(w) {
+		return
+	}
 	code, exp, err := s.createCode(r.Context(), "login", loginTTL)
 	if err != nil {
 		s.writeCoreErr(w, err)

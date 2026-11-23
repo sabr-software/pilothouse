@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 var t0 = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -42,6 +42,11 @@ func TestResolve(t *testing.T) {
 			name:  "pending permission beats hooks",
 			in:    Input{PendingPermission: true, HasHooks: true, Evidence: []Evidence{hook(0, api.StateWaiting, "")}},
 			state: api.StateBlocked, kind: api.BlockPermission, rule: RulePermission, fresh: []bool{true},
+		},
+		{
+			name:  "pending question blocks on a question",
+			in:    Input{PendingPermission: true, PendingKind: api.BlockQuestion, PermissionDetail: "Asks: Which database?", HasHooks: true, Evidence: []Evidence{hook(0, api.StateWorking, "")}},
+			state: api.StateBlocked, kind: api.BlockQuestion, rule: RulePermission, fresh: []bool{true},
 		},
 		{
 			name: "latest hook wins",
@@ -130,6 +135,35 @@ func TestResolve(t *testing.T) {
 			}},
 			state: api.StateStarting, rule: RuleStarting, fresh: []bool{false},
 		},
+		{
+			name:  "just started is starting",
+			in:    Input{HasHooks: true, Evidence: []Evidence{hook(5*time.Second, api.StateStarting, "")}},
+			state: api.StateStarting, rule: RuleHook, fresh: []bool{true},
+		},
+		{
+			name:  "started and silent past the grace is waiting for a prompt",
+			in:    Input{HasHooks: true, Evidence: []Evidence{hook(StartGrace+time.Second, api.StateStarting, "")}},
+			state: api.StateWaiting, rule: RuleIdleStart, fresh: []bool{true},
+		},
+		{
+			name:  "started days ago and never used is still waiting, not stale",
+			in:    Input{HasHooks: true, Evidence: []Evidence{hook(48*time.Hour, api.StateStarting, "")}},
+			state: api.StateWaiting, rule: RuleIdleStart, fresh: []bool{true},
+		},
+		{
+			name: "work after a start wins",
+			in: Input{HasHooks: true, Evidence: []Evidence{
+				hook(time.Minute, api.StateStarting, ""), hook(time.Second, api.StateWorking, ""),
+			}},
+			state: api.StateWorking, rule: RuleHook, fresh: []bool{false, true},
+		},
+		{
+			name: "pending permission beats an idle start",
+			in: Input{PendingPermission: true, HasHooks: true, Evidence: []Evidence{
+				hook(time.Hour, api.StateStarting, ""),
+			}},
+			state: api.StateBlocked, kind: api.BlockPermission, rule: RulePermission, fresh: []bool{true},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -172,6 +206,8 @@ func TestNeedsAttention(t *testing.T) {
 		{api.StateWorking, "", api.StateErrored, "", true},
 		{api.StateWaiting, "", api.StateExited, "", true},
 		{api.StateStarting, "", api.StateUnknown, "", false},
+		{api.StateStarting, "", api.StateWaiting, "", false},
+		{api.StateStarting, "", api.StateBlocked, api.BlockPermission, true},
 	}
 	for _, tt := range tests {
 		if got := NeedsAttention(tt.ps, tt.pk, tt.s, tt.k); got != tt.want {
@@ -211,6 +247,9 @@ func TestFromHook(t *testing.T) {
 		ok    bool
 	}{
 		{adapters.HookEvent{Kind: adapters.HookPreTool, Summary: "Run: ls"}, api.StateWorking, "", true},
+		// A question tool about to wait for a person (Codex request_user_input
+		// has no permission hook to show it otherwise).
+		{adapters.HookEvent{Kind: adapters.HookPreTool, Summary: "Asks: Which database?", Questions: []api.Question{{Text: "Which database?", AllowOther: true}}}, api.StateBlocked, api.BlockQuestion, true},
 		{adapters.HookEvent{Kind: adapters.HookPostTool}, api.StateWorking, "", true},
 		{adapters.HookEvent{Kind: adapters.HookPromptSubmit}, api.StateWorking, "", true},
 		{adapters.HookEvent{Kind: adapters.HookStop}, api.StateWaiting, "", true},
@@ -223,6 +262,9 @@ func TestFromHook(t *testing.T) {
 		{adapters.HookEvent{Kind: adapters.HookNotification, NotificationType: "auth_success"}, "", "", false},
 		{adapters.HookEvent{Kind: adapters.HookNotification, NotificationType: "other"}, "", "", false},
 		{adapters.HookEvent{Kind: adapters.HookUnknown}, "", "", false},
+		// QA M1: subagent activity says nothing about the parent session.
+		{adapters.HookEvent{Kind: adapters.HookSubagentStop}, "", "", false},
+		{adapters.HookEvent{Kind: adapters.HookPreCompact}, api.StateWorking, "", true},
 	}
 	for _, tt := range tests {
 		s, k, d, ok := FromHook(tt.ev)
@@ -232,5 +274,15 @@ func TestFromHook(t *testing.T) {
 	}
 	if _, _, d, _ := FromHook(adapters.HookEvent{Kind: adapters.HookPermission, Summary: "Run: git push"}); d != "Asked to run: git push" {
 		t.Errorf("permission detail = %q", d)
+	}
+}
+
+func TestIsIdleNotification(t *testing.T) {
+	if !IsIdleNotification(adapters.HookEvent{Kind: adapters.HookNotification, NotificationType: "idle_prompt"}) {
+		t.Error("idle_prompt")
+	}
+	if IsIdleNotification(adapters.HookEvent{Kind: adapters.HookNotification, NotificationType: "permission_prompt"}) ||
+		IsIdleNotification(adapters.HookEvent{Kind: adapters.HookStop, NotificationType: "idle_prompt"}) {
+		t.Error("false positive")
 	}
 }

@@ -1,11 +1,14 @@
 // Package policy evaluates user, repo and built-in rules at the pre_tool
 // checkpoint.
 //
-// Rules come from three places, evaluated in this order:
+// Rules come from these places, evaluated in this order:
 //
 //  1. Built-in rules (pilothouse-self-protection), always on.
 //  2. The user file, ~/.pilothouse/policy.yaml.
-//  3. The repo file, <repo>/.pilothouse/policy.yaml, discovered from
+//  3. Managed rules, ~/.pilothouse/rules.yaml (written by Pilothouse: rules
+//     from the inbox and `pilothouse policy add`), then the rules of each
+//     preset it switches on (managed.go, presets.go).
+//  4. The repo file, <repo>/.pilothouse/policy.yaml, discovered from
 //     Input.Repo at evaluation time. Repos not listed in
 //     trusted-repos.yaml may only add deny and ask rules: an agent can
 //     write to the repo it works in, so an untrusted repo file must not
@@ -26,6 +29,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,8 +37,8 @@ import (
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 // Input describes one tool call.
@@ -76,8 +80,13 @@ type Match struct {
 // Options locates the policy inputs.
 type Options struct {
 	UserFile         string   // paths.Policy()
+	ManagedFile      string   // paths.Rules(); "" = no managed rules or presets
 	TrustedReposFile string   // paths.TrustedRepos()
 	ProtectedPaths   []string // from every adapter + paths.Home()
+	// Unprotected are directories inside a protected path that agents
+	// may work in: task worktrees made by Pilothouse before v0.2 under
+	// ~/.pilothouse/worktrees. Settings files inside them stay protected.
+	Unprotected []string
 	// PilothouseHome lets the self-protection rule resolve $PILOTHOUSE_HOME in
 	// shell commands. Optional.
 	PilothouseHome string
@@ -93,20 +102,32 @@ func DefaultOptions(extraProtected ...string) Options {
 			prot = append(prot, p)
 		}
 	}
+	// Task worktrees used to live in the Pilothouse home (they now default
+	// to ~/.pilothouse-worktrees, see internal/task); agents of tasks made
+	// back then must still be able to work without a prompt per call.
+	unprot := []string{filepath.Join(paths.Home(), "worktrees")}
+	if wt := os.Getenv("PILOTHOUSE_WORKTREES"); wt != "" {
+		unprot = append(unprot, wt) // same variable as task.WorktreesRoot
+	}
 	return Options{
 		UserFile:         paths.Policy(),
+		ManagedFile:      paths.Rules(),
 		TrustedReposFile: paths.TrustedRepos(),
 		ProtectedPaths:   prot,
+		Unprotected:      unprot,
 		PilothouseHome:   paths.Home(),
 	}
 }
 
 // File labels used in Result.File and api.PolicyFile.Scope.
 const (
-	BuiltinFile = "builtin"
-	ScopeUser   = "user"
-	ScopeRepo   = "repo"
-	ScopeBuilt  = "builtin"
+	BuiltinFile   = "builtin"
+	ScopeUser     = "user"
+	ScopeRepo     = "repo"
+	ScopeBuilt    = "builtin"
+	ScopeManaged  = "managed"
+	ScopePreset   = "preset"
+	PresetFilePfx = "preset:" // Result.File of a preset rule: "preset:<name>"
 )
 
 // RepoPolicyFile is the repo policy location relative to the repo root.
@@ -125,6 +146,7 @@ type Engine struct {
 	protected      *protectedSet // folded absolute roots (symlinks resolved too) and globs
 	builtin        []*rule
 	user           *slot[[]*rule]
+	managed        *slot[*managedSet]
 	trust          *slot[trustSet]
 
 	reposMu sync.RWMutex
@@ -160,6 +182,7 @@ func Load(opts Options) (*Engine, api.PolicyStatus) {
 		clock:          time.Now,
 	}
 	e.protected = e.protectedSet(opts.ProtectedPaths)
+	e.protected.except = e.protectedSet(opts.Unprotected).roots
 	e.builtin = []*rule{{
 		name:        SelfProtectionRule,
 		description: "Agents must not administer Pilothouse or edit Pilothouse/agent settings without a person",
@@ -167,6 +190,10 @@ func Load(opts Options) (*Engine, api.PolicyStatus) {
 		check:       selfProtection,
 	}}
 	e.user = newPolicySlot(opts.UserFile, e.compileFile)
+	e.managed = newSlot(opts.ManagedFile, func(path string, data []byte) (*managedSet, error) {
+		return compileManaged(path, data, e.home)
+	})
+	e.managed.emptyErr = emptyPolicyMsg
 	e.trust = newSlot(opts.TrustedReposFile, parseTrustSet)
 	return e, e.Reload()
 }
@@ -176,6 +203,7 @@ func Load(opts Options) (*Engine, api.PolicyStatus) {
 func (e *Engine) Reload() api.PolicyStatus {
 	now := e.clock().UnixNano()
 	e.user.get(now, true)
+	e.managed.get(now, true)
 	e.trust.get(now, true)
 	e.reposMu.RLock()
 	repos := make([]*repoState, 0, len(e.repos))
@@ -193,7 +221,7 @@ func (e *Engine) Reload() api.PolicyStatus {
 // on disk since they were last loaded. Repo files are re-checked by
 // Evaluate itself.
 func (e *Engine) Changed() bool {
-	return e.user.changed() || e.trust.changed()
+	return e.user.changed() || e.managed.changed() || e.trust.changed()
 }
 
 // Status describes the loaded files.
@@ -217,6 +245,28 @@ func (e *Engine) Status() api.PolicyStatus {
 		st.Files = append(st.Files, pf)
 	}
 	add(api.PolicyFile{Path: e.opts.UserFile, Scope: ScopeUser, Trusted: true}, e.user.cur.Load())
+	if e.opts.ManagedFile != "" {
+		pf := api.PolicyFile{Path: e.opts.ManagedFile, Scope: ScopeManaged, Trusted: true}
+		var presets []compiledPreset
+		if snap := e.managed.cur.Load(); snap != nil {
+			if snap.val != nil {
+				pf.Rules, presets = len(snap.val.rules), snap.val.presets
+			}
+			if snap.err != nil {
+				pf.Error = snap.err.Error()
+				st.Errors = append(st.Errors, errorLines(snap.err)...)
+				if snap.hadGood {
+					st.Errors = append(st.Errors, fmt.Sprintf("%s: still using its last valid version (%d rules) until this is fixed", pf.Path, pf.Rules))
+				}
+			}
+		}
+		st.Rules += pf.Rules
+		st.Files = append(st.Files, pf)
+		for _, p := range presets {
+			st.Rules += len(p.rules)
+			st.Files = append(st.Files, api.PolicyFile{Path: PresetFilePfx + p.name, Scope: ScopePreset, Rules: len(p.rules), Trusted: true})
+		}
+	}
 	if ts := e.trust.cur.Load(); ts != nil && ts.err != nil {
 		st.Errors = append(st.Errors, errorLines(ts.err)...)
 	}
@@ -272,6 +322,12 @@ func (e *Engine) Evaluate(in Input) Result {
 	if u := e.user.get(nanos, false); len(u.val) > 0 {
 		d.apply(&c, u.val, e.opts.UserFile, true)
 	}
+	if m := e.managed.get(nanos, false); m.val != nil {
+		d.apply(&c, m.val.rules, e.opts.ManagedFile, true)
+		for _, p := range m.val.presets {
+			d.apply(&c, p.rules, PresetFilePfx+p.name, true)
+		}
+	}
 	if c.repo != "" {
 		rs := e.repoState(c.repo, nanos)
 		if snap := rs.file.get(nanos, false); len(snap.val) > 0 {
@@ -317,6 +373,14 @@ func (d *decider) apply(c *evalCtx, rules []*rule, file string, trusted bool) {
 			d.res.Matched = append(d.res.Matched, m)
 			continue
 		}
+		if r.action == api.BehaviorAllow && c.in.ToolKind == api.ToolShell && len(c.in.Paths) > 0 && r.usesPaths() {
+			// A shell command's paths are only the files an apply_patch
+			// heredoc in it names; the command may do anything else too.
+			// They are good enough to deny or ask on, never to allow.
+			m.Ignored = shellPathAllowIgnored
+			d.res.Matched = append(d.res.Matched, m)
+			continue
+		}
 		d.res.Matched = append(d.res.Matched, m)
 		if rk := rank(r.action); rk > d.bestRank {
 			d.bestRank = rk
@@ -327,6 +391,19 @@ func (d *decider) apply(c *evalCtx, rules []*rule, file string, trusted bool) {
 }
 
 func (d *decider) result() Result { return d.res }
+
+const shellPathAllowIgnored = "allow rule decided on the files a shell command patches; the command may do more, so only deny and ask rules use them"
+
+// usesPaths reports whether the rule looks at the call's files: a `path:`
+// match, or a `when:` that mentions path or paths.
+func (r *rule) usesPaths() bool {
+	for _, m := range r.match {
+		if m.field == fPath {
+			return true
+		}
+	}
+	return strings.Contains(r.whenSrc, "path")
+}
 
 func (r *rule) messageFor(dynamic string) string {
 	switch {
@@ -353,7 +430,21 @@ func (r *rule) eval(c *evalCtx) (ok bool, msg string, err error) {
 		return false, "", nil
 	}
 	for i := range r.match {
-		if !c.matchField(&r.match[i]) {
+		fm := &r.match[i]
+		var ok bool
+		switch {
+		case fm.field == fCommand && r.shellAware && c.in.ToolKind == api.ToolShell && c.in.Command != "":
+			if r.action == api.BehaviorAllow {
+				ok = c.allowCommand(fm.globs)
+			} else {
+				ok = c.strictCommand(fm)
+			}
+		case fm.field == fPath:
+			ok = c.matchPaths(fm, r.action == api.BehaviorAllow)
+		default:
+			ok = c.matchField(fm)
+		}
+		if !ok {
 			return false, "", nil
 		}
 	}
@@ -390,19 +481,30 @@ type evalCtx struct {
 
 	paths     []string
 	pathsDone bool
+	real      []string
+	realDone  bool
 	pathsVal  ref.Val
 	input     map[string]any
 	inputDone bool
 	inputVal  ref.Val
 	roots     *protectedSet
 	rootsDone bool
+	segs      *shellSegs // shell-aware rules' view of the command, on first use
 }
 
 // celPaths and celInput convert once per call: several rules may read
 // the same variable.
 func (c *evalCtx) celPaths() ref.Val {
 	if c.pathsVal == nil {
-		c.pathsVal = types.NewStringList(types.DefaultTypeAdapter, c.absPaths())
+		// Both names of a file reached through a symlink, so a condition
+		// on the real location sees it.
+		all := c.absPaths()
+		for i, r := range c.realPaths() {
+			if r != all[i] {
+				all = append(slices.Clip(all), r)
+			}
+		}
+		c.pathsVal = types.NewStringList(types.DefaultTypeAdapter, all)
 	}
 	return c.pathsVal
 }
@@ -434,17 +536,49 @@ func (c *evalCtx) inputMap() map[string]any {
 	return c.input
 }
 
-func (c *evalCtx) matchField(fm *fieldMatch) bool {
-	if fm.field == fPath {
-		for _, p := range c.absPaths() {
-			for _, g := range fm.globs {
-				if g.match(p) {
-					return true
-				}
+// realPaths is absPaths with symlinks resolved, index for index: the files
+// the call would touch, whatever it called them.
+func (c *evalCtx) realPaths() []string {
+	if !c.realDone {
+		c.realDone = true
+		paths := c.absPaths()
+		c.real = make([]string, len(paths))
+		for i, p := range paths {
+			c.real[i] = p
+			if c.eng != nil {
+				c.real[i], _ = c.eng.resolveSymlinks(p, c.wall)
 			}
 		}
-		return false
 	}
+	return c.real
+}
+
+// matchPaths is the `path:` test. A file has more than one name: letter
+// case on a file system that ignores it, and any path through a symlink.
+// A deny or ask rule holds if either the name the call used or the file it
+// resolves to matches, for any file of the call. An allow rule has to
+// match the resolved file, and every file of the call: allowing lib/**
+// does not allow lib/link/x where link points elsewhere, nor a patch that
+// also touches a file outside lib.
+func (c *evalCtx) matchPaths(fm *fieldMatch, allow bool) bool {
+	paths, real := c.absPaths(), c.realPaths()
+	if allow {
+		for _, r := range real {
+			if !anyGlob(fm.globs, foldPath(r)) {
+				return false
+			}
+		}
+		return len(real) > 0
+	}
+	for i, p := range paths {
+		if anyGlob(fm.globs, foldPath(p)) || (real[i] != p && anyGlob(fm.globs, foldPath(real[i]))) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *evalCtx) matchField(fm *fieldMatch) bool {
 	var v string
 	switch fm.field {
 	case fAgent:
@@ -456,9 +590,9 @@ func (c *evalCtx) matchField(fm *fieldMatch) bool {
 	case fCommand:
 		v = c.in.Command
 	case fCwd:
-		v = c.cwd
+		v = foldPath(c.cwd)
 	case fRepo:
-		v = c.repo
+		v = foldPath(c.repo)
 	case fBranch:
 		v = c.in.Branch
 	}

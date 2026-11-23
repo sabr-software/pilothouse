@@ -17,11 +17,11 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
-	"github.com/xasdta/pilothouse/internal/paths"
-	"github.com/xasdta/pilothouse/internal/task"
-	"github.com/xasdta/pilothouse/internal/wrap"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/task"
+	"github.com/sabr-software/pilothouse/internal/wrap"
 )
 
 // Workstream D: `run`, `attach`, hidden `__holder`, and `task …`.
@@ -251,10 +251,15 @@ func newTaskCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "task",
 		Short: "Run a prompt in its own git worktree and branch, then review and ship it",
-		Long: `Tasks give each agent run its own git worktree (under ~/.pilothouse/worktrees)
+		Long: `Tasks give each agent run its own git worktree (under ~/.pilothouse-worktrees)
 and branch (pilothouse/<slug>), so several agents can work on one repo without
 touching your checkout. Tasks are recorded in ~/.pilothouse/tasks.json and
-mirrored to the daemon when it is running.`,
+mirrored to the daemon when it is running; the web app can start, review and
+ship them too.
+
+A repo's .pilothouse/task.yaml can copy untracked files (.env) into each new
+worktree and run setup commands (npm ci) before the agent starts. Setup
+commands and env only run in repos you trust: pilothouse policy trust.`,
 		Args: cobra.NoArgs,
 	}
 	cmd.AddCommand(newTaskNewCmd(), newTaskLsCmd(), newTaskDiffCmd(), newTaskDoneCmd(), newTaskAbandonCmd())
@@ -271,7 +276,7 @@ func newTaskNewCmd() *cobra.Command {
 		attach            bool
 	)
 	cmd := &cobra.Command{
-		Use:   `new [--agent claude|codex] [--base ref] [--name slug] [-a] "<prompt>"`,
+		Use:   `new [--agent claude|codex|opencode|grok] [--base ref] [--name slug] [-a] "<prompt>"`,
 		Short: "Start an agent on a prompt in a new worktree",
 		Example: `  pilothouse task new "add a --json flag to the export command"
   pilothouse task new --agent codex --base main -a "fix the flaky login test"`,
@@ -283,15 +288,17 @@ func newTaskNewCmd() *cobra.Command {
 			}
 			cols, rows := terminalSize()
 			m := newTaskManager(cmd)
+			m.SetupOut = cmd.ErrOrStderr() // task.yaml's setup output, as it runs
 			t, err := m.New(cmd.Context(), task.NewOptions{
 				Prompt: args[0], Agent: agent, Base: base, Name: name, Dir: cwd, Cols: cols, Rows: rows,
+				By: "cli",
 			})
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "task %s (%s) started\n  worktree: %s\n  branch:   %s (from %s)\n  session:  %s\n",
-				t.ID, t.Title, t.Worktree, t.Branch, t.BaseRef, t.SessionID)
+				oneLineText(t.ID), oneLineText(t.Title), oneLineText(t.Worktree), oneLineText(t.Branch), oneLineText(t.BaseRef), oneLineText(t.SessionID))
 			if !attach {
 				fmt.Fprintf(out, "attach: pilothouse attach %s · review: pilothouse task diff %s\n", t.SessionID, t.ID)
 				return nil
@@ -299,7 +306,7 @@ func newTaskNewCmd() *cobra.Command {
 			return attachTerminal(cmd.Context(), cmd.ErrOrStderr(), paths.HolderSocket(t.SessionID), true)
 		},
 	}
-	cmd.Flags().StringVar(&agent, "agent", "claude", "agent to run: claude, codex, or any command that takes the prompt as its argument")
+	cmd.Flags().StringVar(&agent, "agent", "claude", "agent to run: claude, codex, opencode, grok, or any command that takes the prompt as its argument")
 	cmd.Flags().StringVar(&base, "base", "", "ref to branch from (default: the current branch)")
 	cmd.Flags().StringVar(&name, "name", "", "slug for the branch and worktree (default: from the prompt)")
 	cmd.Flags().BoolVarP(&attach, "attach", "a", false, "attach to the agent right away")
@@ -317,10 +324,11 @@ func newTaskLsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			forPrint(&views) // titles come from prompts, states from the daemon
 			out := cmd.OutOrStdout()
 			shown := 0
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tTASK\tSTATUS\tSESSION\tSTATE\tAGE\tWORKTREE")
+			fmt.Fprintln(tw, "ID\tTASK\tSTATUS\tBY\tSESSION\tSTATE\tAGE\tWORKTREE")
 			for _, v := range views {
 				if !all && (v.Status == api.TaskDone || v.Status == api.TaskAbandon) {
 					continue
@@ -334,7 +342,7 @@ func newTaskLsCmd() *cobra.Command {
 				if sess == "" {
 					sess = "-"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Title, v.Status, sess, state,
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", v.ID, v.Title, v.Status, startedBy(v.By), sess, state,
 					age(v.CreatedAt), v.Worktree)
 			}
 			if shown == 0 {
@@ -350,6 +358,15 @@ func newTaskLsCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "include done and abandoned tasks")
 	return cmd
+}
+
+// startedBy is Task.By for `task ls`: cli, tui or device:<id>
+// (`pilothouse devices` names it); "-" for tasks from before 0.2.
+func startedBy(by string) string {
+	if by == "" {
+		return "-"
+	}
+	return by
 }
 
 func age(t time.Time) string {
@@ -372,7 +389,13 @@ func newTaskDiffCmd() *cobra.Command {
 		Short: "Show what a task changed relative to its base (committed and uncommitted)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return newTaskManager(cmd).Diff(cmd.Context(), args[0], stat, cmd.OutOrStdout())
+			// The patch quotes whatever the agent wrote to its files.
+			out, done := rawOut(cmd.OutOrStdout())
+			if err := newTaskManager(cmd).Diff(cmd.Context(), args[0], stat, out); err != nil {
+				_ = done()
+				return err
+			}
+			return done()
 		},
 	}
 	cmd.Flags().BoolVar(&stat, "stat", false, "show a diffstat instead of the patch")
@@ -394,7 +417,7 @@ changes or the agent is still running, unless --force.`,
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "task %s (%s) done; branch %s kept\n", t.ID, t.Title, t.Branch)
+			fmt.Fprintf(cmd.OutOrStdout(), "task %s (%s) done; branch %s kept\n", oneLineText(t.ID), oneLineText(t.Title), oneLineText(t.Branch))
 			return nil
 		},
 	}
@@ -415,7 +438,7 @@ func newTaskAbandonCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "task %s (%s) abandoned\n", t.ID, t.Title)
+			fmt.Fprintf(cmd.OutOrStdout(), "task %s (%s) abandoned\n", oneLineText(t.ID), oneLineText(t.Title))
 			return nil
 		},
 	}

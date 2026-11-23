@@ -3,14 +3,20 @@ package wrap
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/creack/pty"
+	"golang.org/x/term"
+
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 type holderRun struct {
@@ -114,10 +120,13 @@ func TestHolderEnvironment(t *testing.T) {
 	s := attachSession(t, h.sock, true)
 	s.waitOutput("env:1:" + h.sid + ":t_abc:xterm-256color")
 	// Attaching resizes to the client's size (100x30); the initial size
-	// (27 91) may already have been printed.
-	if !strings.Contains(s.output(), "27 91") && !strings.Contains(s.output(), "30 100") {
-		t.Fatalf("no size in %q", s.output())
-	}
+	// (27 91) may already have been printed. `stty size` runs after the
+	// echo, so under load its line can arrive in a later read: wait for
+	// it instead of checking right after the env line.
+	waitFor(t, 10*time.Second, "stty size output", func() bool {
+		out := s.output()
+		return strings.Contains(out, "27 91") || strings.Contains(out, "30 100")
+	})
 	s.send("\r")
 	h.wait(t)
 }
@@ -329,4 +338,124 @@ func TestHolderRejectsBadClients(t *testing.T) {
 	b.send("\r")
 	b.waitFrame(FrameExit)
 	h.wait(t)
+}
+
+// L3: a holder whose agent reports nothing new still brings a restarted
+// daemon up to date: it notices the restart (daemon gone, or a new pid)
+// through the health check, registers again and re-sends the last state.
+func TestHolderReregistersAfterDaemonRestart(t *testing.T) {
+	testEnv(t)
+	old := reporterHealthEvery
+	reporterHealthEvery = 200 * time.Millisecond
+	t.Cleanup(func() { reporterHealthEvery = old })
+
+	gotState := func(fd *fakeDaemon, sid string) func() bool {
+		return func() bool {
+			var reg, osc bool
+			for _, r := range fd.requests() {
+				reg = reg || r.Path == "/v1/sessions/wrapped"
+				osc = osc || (reg && r.Path == "/v1/sessions/"+sid+"/osc" && strings.Contains(string(r.Body), `"kind":"permission"`))
+			}
+			return reg && osc
+		}
+	}
+
+	fd := startFakeDaemon(t)
+	h := startHolder(t, HolderConfig{
+		Argv:   []string{"/bin/sh", "-c", `printf '\033]7501;state=blocked:app=x:kind=permission\033\\'; read x; exit 0`},
+		Linger: 10 * time.Second,
+	})
+	waitFor(t, 5*time.Second, "first registration and state", gotState(fd, h.sid))
+
+	// Restart without downtime between two checks: same socket, new pid.
+	fd.mu.Lock()
+	fd.reqs = nil
+	fd.mu.Unlock()
+	fd.setPID(2000)
+	waitFor(t, 5*time.Second, "re-registration after pid change", gotState(fd, h.sid))
+
+	// Daemon down, then a new one on the same socket.
+	fd.srv.Close()
+	time.Sleep(500 * time.Millisecond)
+	fd2 := startFakeDaemon(t)
+	fd2.setPID(3000)
+	waitFor(t, 6*time.Second, "re-registration with the new daemon", gotState(fd2, h.sid))
+	if fd2.healthChecks() == 0 {
+		t.Fatal("no health checks reached the new daemon")
+	}
+
+	// Steady state: no re-registration while the daemon stays the same.
+	time.Sleep(700 * time.Millisecond)
+	n := 0
+	for _, r := range fd2.requests() {
+		if r.Path == "/v1/sessions/wrapped" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("registered %d times with an unchanged daemon, want 1", n)
+	}
+	h.stop()
+	h.wait(t)
+}
+
+// L1: the holder answers Claude Code's OSC 7501 support query on the
+// agent's input, with or without a terminal attached.
+func TestHolderAnswersOSCQuery(t *testing.T) {
+	testEnv(t)
+	agent := `stty raw -echo; printf '\033]7501;?\033\\'; ` +
+		`r=$(dd bs=1 count=10 2>/dev/null | od -An -c | tr -d ' \n'); stty sane; echo "reply:$r"; read x`
+	h := startHolder(t, HolderConfig{Argv: []string{"/bin/sh", "-c", agent}})
+	time.Sleep(300 * time.Millisecond) // no client yet: the holder answers anyway
+	s := attachSession(t, h.sock, true)
+	s.waitOutput(`reply:033]7501;?033\`)
+	s.send("\r")
+	h.wait(t)
+}
+
+// An agent that keeps asking without reading its input fills the PTY, and
+// the answers wait. They must not wait in a goroutine each, and every one
+// of them still arrives once the agent reads.
+func TestOSCQueryAnswersDoNotPileUp(t *testing.T) {
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ptmx.Close()
+	defer tty.Close()
+	if _, err := term.MakeRaw(int(tty.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	h := &Holder{log: slog.New(slog.DiscardHandler), ptmx: ptmx}
+	const queries = 3000
+	before := runtime.NumGoroutine()
+	for i := 0; i < queries; i++ {
+		h.answerOSCQuery()
+	}
+	time.Sleep(300 * time.Millisecond) // whatever was started is now stuck on the full PTY
+	if n := runtime.NumGoroutine() - before; n > 5 {
+		t.Errorf("%d goroutines waiting to answer %d queries", n, queries)
+	}
+
+	got := make(chan string, 1)
+	go func() {
+		buf := make([]byte, queries*len(QueryReply))
+		n, _ := io.ReadFull(tty, buf)
+		got <- string(buf[:n])
+	}()
+	select {
+	case s := <-got:
+		if s != strings.Repeat(QueryReply, queries) {
+			t.Errorf("read %d bytes of answers, want %d whole ones", len(s), queries)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the answers never all arrived")
+	}
+	waitFor(t, 5*time.Second, "the answering goroutine to finish", func() bool { return runtime.NumGoroutine() <= before })
+	// And it starts again for the next query.
+	h.answerOSCQuery()
+	buf := make([]byte, len(QueryReply))
+	if _, err := io.ReadFull(tty, buf); err != nil || string(buf) != QueryReply {
+		t.Fatalf("a later query: %q %v", buf, err)
+	}
 }

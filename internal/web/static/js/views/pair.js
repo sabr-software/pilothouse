@@ -1,6 +1,8 @@
-import { h, icon } from '../dom.js';
+import { h, icon, fill, add } from '../dom.js';
 import { api } from '../api.js';
-import { pushStatus } from '../push.js';
+import { pushStatus, isIOS, isStandalone } from '../push.js';
+import { passkeySupported, persistStorage, addPasskeyButton } from '../passkey.js';
+import { canScan, scanPairCode } from '../scan.js';
 
 /** A friendly default name: "iPhone", "Pixel", "Chrome on Mac"… */
 export function guessName() {
@@ -17,7 +19,7 @@ export function guessName() {
 
 function messageFor(err) {
   switch (err.code) {
-    case 'invalid_code': return 'That code didn’t work — it may be used or expired. Run pilothouse pair again.';
+    case 'invalid_code': return 'That code didn’t work — it may be used or expired. Run pilothouse pair again and enter the new code.';
     case 'rate_limited': return 'Too many tries. Wait a minute and try again.';
     case 'network': return 'Can’t reach your computer. Is the daemon running?';
     default: return err.message || 'Pairing failed.';
@@ -25,10 +27,12 @@ function messageFor(err) {
 }
 
 /**
- * Pair screen. mode 'login' (from `pilothouse open`) signs in automatically.
- * onDone(me) is called after the cookie is set.
+ * Pair screen. mode 'login' (from `pilothouse open`) signs in automatically;
+ * mode 'repair' pairs a signed-in browser again after its key was lost (the
+ * daemon replaces the old device). onDone(me) is called after the cookie is set.
  */
-export function pairView({ code, mode, onDone }) {
+export function pairView({ code, mode, name, onDone }) {
+  const repair = mode === 'repair';
   const root = h('div', { class: 'view pair' });
   const hero = (title, text) => h('div', { class: 'pair-hero' },
     h('img', { class: 'appicon', src: '/icons/icon-192.png', alt: '', width: 84, height: 84 }),
@@ -36,73 +40,189 @@ export function pairView({ code, mode, onDone }) {
 
   async function redeem(c, name) {
     if (!self.PilothouseKeys) throw new Error('Keys unavailable');
-    const publicKey = await self.PilothouseKeys.create();
-    return api('POST', '/api/pair', { code: c, name, public_key: publicKey });
+    // Keep the current key until the computer has accepted the new one: a
+    // pairing that fails (a used or mistyped code, an old sign-in link)
+    // must not leave a signed-in browser with a key no one knows.
+    const rec = await self.PilothouseKeys.generate();
+    persistStorage();
+    const me = await api('POST', '/api/pair', { code: c, name, public_key: rec.spki });
+    await self.PilothouseKeys.save(rec);
+    return me;
+  }
+
+  // A link opened again (its one-time code already used) in a browser that
+  // is signed in: there is nothing to do, so open the app.
+  async function signedIn(e) {
+    if (!e || e.code !== 'invalid_code') return null;
+    try {
+      const me = await api('GET', '/api/me');
+      return me && me.device ? me : null;
+    } catch { return null; }
   }
 
   if (mode === 'login' && code) {
     const err = h('p', { class: 'form-error', role: 'alert' });
-    root.append(hero('Signing in…', 'Connecting this browser to your computer.'), err);
-    redeem(code, guessName()).then(onDone, (e) => {
-      root.replaceChildren(hero('Couldn’t sign in', messageFor(e)),
+    add(root, hero('Signing in…', 'Connecting this browser to your computer.'), err);
+    redeem(code, guessName()).then(onDone, async (e) => {
+      const me = await signedIn(e);
+      if (me) { onDone(me); return; }
+      fill(root, hero('Couldn’t sign in', messageFor(e)),
         h('div', { class: 'terminal-hint' }, h('span', { class: 'prompt' }, '$'), 'pilothouse open'));
     });
     return { el: root };
   }
 
   // Without a code in the link, the person types the one `pilothouse pair` shows.
+  // A code from the link that fails is shown as failed, and the field to
+  // type a new one appears.
+  let linkCode = code;
   const err = h('p', { class: 'form-error', role: 'alert', 'aria-live': 'assertive' });
-  const codeInput = code ? null : h('input', {
-    class: 'input code-input', id: 'pair-code', autocomplete: 'one-time-code', autocapitalize: 'characters',
-    spellcheck: 'false', inputmode: 'text', placeholder: 'XXXX-XXXX-XXXX', maxlength: 20, required: true,
+  // Not a login: keep password managers (iCloud Passwords in Chrome) quiet.
+  const noManagers = { 'data-1p-ignore': '', 'data-lpignore': 'true', 'data-bwignore': '', 'data-form-type': 'other' };
+  const codeInput = h('input', {
+    class: 'input code-input', id: 'pair-code', autocomplete: 'off', autocapitalize: 'characters',
+    spellcheck: 'false', inputmode: 'text', placeholder: 'XXXX-XXXX-XXXX', maxlength: 20, required: true, ...noManagers,
   });
-  const nameInput = h('input', { class: 'input', id: 'pair-name', value: guessName(), maxlength: 60, autocomplete: 'off', required: true });
-  const submit = h('button', { class: 'btn primary block', type: 'submit' }, 'Pair this device');
-  const form = h('form', { novalidate: true },
+  const codeField = (label) => h('div', null, h('label', { class: 'field-label', for: 'pair-code' }, label), codeInput);
+  const codeSlot = h('div', { class: 'code-slot' },
     code
-      ? h('div', { class: 'code-chip', 'aria-label': 'Pairing code ' + code }, icon('check', 'sm'), code)
-      : h('div', null, h('label', { class: 'field-label', for: 'pair-code' }, 'Pairing code'), codeInput),
+      ? h('div', { class: 'code-chip' }, icon('check', 'sm'), h('span', { class: 'sr-only' }, 'Pairing code '), code)
+      : codeField('Pairing code'));
+  const nameInput = h('input', { class: 'input', id: 'pair-name', value: name || guessName(), maxlength: 60, autocomplete: 'off', required: true, ...noManagers });
+  // On a phone, scanning the QR code from inside the app is the easy way
+  // (the iPhone Camera app would open it in Safari instead of here).
+  const scanFirst = !code && canScan() && navigator.maxTouchPoints > 0;
+  const submit = h('button', { class: scanFirst ? 'btn secondary block' : 'btn primary block', type: 'submit' }, 'Pair this device');
+  const scanBtn = scanFirst
+    ? h('button', { class: 'btn primary block big scan-btn', type: 'button' }, icon('scan'), 'Scan QR code')
+    : null;
+  const scanPart = scanFirst
+    ? h('div', { class: 'scan-part' },
+      scanBtn,
+      isIOS() ? h('p', { class: 'fineprint' }, 'Scan here, not with the Camera app — it would open Safari instead of this app.') : null,
+      h('div', { class: 'or', role: 'separator' }, h('span', null, 'or type the code')))
+    : null;
+  if (scanBtn) {
+    scanBtn.addEventListener('click', async () => {
+      const c = await scanPairCode();
+      if (!c) return;
+      codeInput.value = c;
+      form.requestSubmit();
+    });
+    // Typing a code makes Pair the main button.
+    codeInput.addEventListener('input', () => {
+      submit.className = codeInput.value.trim() ? 'btn primary block' : 'btn secondary block';
+    });
+  }
+  const form = h('form', { novalidate: true },
+    scanPart,
+    codeSlot,
     h('div', null, h('label', { class: 'field-label', for: 'pair-name' }, 'Name this device'), nameInput),
     err,
     submit);
 
+  function linkCodeFailed() {
+    const failed = linkCode;
+    linkCode = '';
+    fill(codeSlot,
+      h('div', { class: 'code-chip bad' }, icon('x', 'sm'),
+        h('span', { class: 'sr-only' }, 'Pairing code '), h('s', null, failed), h('span', { class: 'sr-only' }, ' didn’t work')),
+      codeField('Enter a new code'));
+  }
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const c = code || codeInput.value.trim();
+    const c = linkCode || codeInput.value.trim();
     if (!c) { err.textContent = 'Enter the code shown by pilothouse pair.'; codeInput.focus(); return; }
     submit.disabled = true;
-    submit.replaceChildren(h('span', { class: 'spin', 'aria-hidden': 'true' }), 'Pairing…');
+    fill(submit, h('span', { class: 'spin', 'aria-hidden': 'true' }), 'Pairing…');
     err.textContent = '';
     try {
       const me = await redeem(c, nameInput.value.trim() || guessName());
       showDone(me);
     } catch (e2) {
+      // The code from a link was used already, and this browser is signed in.
+      const me = linkCode ? await signedIn(e2) : null;
+      if (me) { onDone(me); return; }
       err.textContent = messageFor(e2);
       submit.disabled = false;
-      submit.replaceChildren('Pair this device');
+      fill(submit, 'Pair this device');
+      if (e2.code !== 'network' && e2.code !== 'rate_limited') {
+        if (linkCode) linkCodeFailed();
+        else codeInput.select();
+        codeInput.focus();
+      }
     }
   });
 
-  root.append(
-    hero('Pair with Pilothouse', code
-      ? 'Answer your coding agents from this device when you’re away from your desk.'
-      : 'Run pilothouse pair on your computer and scan the QR code, or type the code here.'),
+  const iosNote = isIOS() && !isStandalone()
+    ? h('div', { class: 'notice pair-note' }, icon('phone', 'sm'),
+      h('div', null,
+        h('b', null, 'Pair inside the Home Screen app'),
+        h('p', null, 'iPhone keeps Safari and the Home Screen app separate. Add Pilothouse to your Home Screen first, then pair from the installed app. A key made in Safari cannot sign decisions in the app.')))
+    : null;
+  add(root,
+    repair
+      ? hero('Pair this device again', scanFirst
+        ? 'On your computer, run pilothouse pair. Then scan the QR code it shows.'
+        : 'On your computer, run pilothouse pair. Then type the code it shows below.')
+      : hero('Pair with Pilothouse', code
+        ? 'Answer your coding agents from this device when you’re away from your desk.'
+        : scanFirst
+          ? 'Run pilothouse pair on your computer, then scan the QR code it shows.'
+          : 'Run pilothouse pair on your computer and type the code it shows.'),
+    repair ? h('div', { class: 'terminal-hint' }, h('span', { class: 'prompt' }, '$'), 'pilothouse pair') : null,
+    repair ? null : iosNote,
     form,
     h('p', { class: 'fineprint' }, icon('key', 'sm'),
       'A private key is created on this device and never leaves it. Every answer you send is signed with it.'));
 
   async function showDone(me) {
     const st = await pushStatus().catch(() => 'unsupported');
-    const next = h('button', { class: 'btn primary block', type: 'button', onclick: () => onDone(me, st === 'off' || st === 'ios-install') },
-      st === 'off' || st === 'ios-install' ? 'Set up notifications' : 'Open inbox');
-    root.replaceChildren(
+    // Pairing is complete either way: notifications are an option, not a gate.
+    const offerNotifications = st === 'off' || st === 'ios-install';
+    // With a passkey to add, that is the one big action; the inbox can wait.
+    const canPasskey = passkeySupported();
+    const open = h('button', { class: canPasskey ? 'btn secondary block big' : 'btn primary block big', type: 'button', onclick: () => onDone(me, false) }, 'Open inbox');
+    const actions = h('div', { class: 'pair-actions' },
+      open,
+      offerNotifications
+        ? h('button', { class: 'btn secondary block', type: 'button', onclick: () => onDone(me, true) }, 'Set up notifications')
+        : null);
+    // A passkey lets Face ID restore the signing key if iOS clears it.
+    const passkey = canPasskey
+      ? h('div', { class: 'pair-note pair-step' },
+        h('b', null, 'One more step: add a passkey'),
+        h('p', null, 'If iPhone ever clears this app, Face ID or Touch ID brings it back — no need to pair again.'),
+        addPasskeyButton('btn primary block big', (m) => {
+          me = m;
+          passkey.replaceWith(h('p', { class: 'pair-ok' }, icon('check', 'sm'), 'Passkey added'));
+          open.className = 'btn primary block big';
+          open.focus();
+        }))
+      : null;
+    // Prove it: a signed check the computer verifies with the new key.
+    const proof = h('p', { class: 'pair-check', role: 'status' }, h('span', { class: 'spin', 'aria-hidden': 'true' }), 'Checking that this device can sign…');
+    self.PilothouseKeys.check(me.device.id).then((res) => {
+      fill(proof, res.ok
+        ? [icon('check', 'sm'), 'Signing works: your computer verified this device’s key.']
+        : [icon('alert', 'sm'), (res.data && res.data.error) || 'Your computer couldn’t verify this device’s key. Pair again.']);
+      proof.classList.add(res.ok ? 'ok' : 'bad');
+    });
+    fill(root,
       h('div', { class: 'pair-hero' },
         h('div', { class: 'done-mark' }, icon('check')),
         h('h1', null, 'You’re paired'),
-        h('p', null, `${me.device.name} can now answer for ${me.machine}.`)),
-      next);
-    next.focus();
+        h('p', null, `${me.device.name} can now answer for ${me.machine}.`), proof),
+      passkey,
+      actions,
+      offerNotifications
+        ? h('p', { class: 'fineprint' }, icon('bell', 'sm'), 'You can turn on notifications later in Settings.')
+        : null);
+    open.focus();
   }
 
-  return { el: root, focus: () => (codeInput || nameInput).focus() };
+  // Focusing the field would open the keyboard over the Scan button.
+  if (repair && !scanFirst) setTimeout(() => codeInput.focus(), 0);
+  return { el: root, focus: () => (code ? nameInput : scanBtn || codeInput).focus() };
 }

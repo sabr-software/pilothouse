@@ -56,17 +56,43 @@
     return tx('readonly', function (st) { return st.get(KEY); });
   }
 
-  /** Creates a fresh key pair (replacing any old one); resolves to the SPKI. */
-  function create() {
+  function noKey(mismatch) {
+    try { g.dispatchEvent(new g.CustomEvent('pilothouse:nokey', { detail: { mismatch: !!mismatch } })); } catch (e) { /* older browser */ }
+  }
+
+  // The computer refused the signature: this browser's key isn't the one
+  // it has for the device. Say what fixes it, and show the pair prompt.
+  function refused(data) {
+    if (data && data.code === 'bad_signature') {
+      noKey(true);
+      data.error = 'This device’s key doesn’t match the one your computer has for it. Pair it again.';
+    }
+    return data;
+  }
+
+  /**
+   * Makes a fresh key pair without storing it; resolves to the record
+   * {privateKey, publicKey, spki, created}. save() stores it.
+   */
+  function generate() {
     var subtle = g.crypto && g.crypto.subtle;
     if (!subtle) return Promise.reject(new Error('This browser cannot create keys here (a secure https connection is required).'));
     return subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify'])
       .then(function (pair) {
         return subtle.exportKey('spki', pair.publicKey).then(function (spki) {
-          var rec = { privateKey: pair.privateKey, publicKey: pair.publicKey, spki: b64url(spki), created: Date.now() };
-          return tx('readwrite', function (st) { return st.put(rec, KEY); }).then(function () { return rec.spki; });
+          return { privateKey: pair.privateKey, publicKey: pair.publicKey, spki: b64url(spki), created: Date.now() };
         });
       });
+  }
+
+  /** Stores rec as this device's key (replacing any old one); resolves to the SPKI. */
+  function save(rec) {
+    return tx('readwrite', function (st) { return st.put(rec, KEY); }).then(function () { return rec.spki; });
+  }
+
+  /** Creates and stores a fresh key pair; resolves to the SPKI. */
+  function create() {
+    return generate().then(save);
   }
 
   function clear() {
@@ -81,6 +107,7 @@
     scope = scope || 'once';
     return load().then(function (rec) {
       if (!rec || !rec.privateKey) {
+        noKey();
         return { ok: false, status: 0, data: { code: 'no_key', error: 'This device has no signing key. Pair it again.' } };
       }
       var ts = Date.now();
@@ -96,7 +123,7 @@
           body: JSON.stringify(body)
         }).then(function (res) {
           return res.json().catch(function () { return {}; }).then(function (data) {
-            return { ok: res.ok, status: res.status, data: data };
+            return { ok: res.ok, status: res.status, data: refused(data) };
           });
         });
       });
@@ -105,5 +132,89 @@
     });
   }
 
-  g.PilothouseKeys = { load: load, create: create, clear: clear, canonical: canonical, decide: decide };
+  /** The exact string the daemon verifies for 0.2 actions (internal/web CanonicalAction). */
+  function canonicalAction(action, target, payloadHash, ts, nonce) {
+    return ['pilothouse-action:v2', action, target, payloadHash, String(ts), nonce].join('\n');
+  }
+
+  function sha256b64url(text) {
+    return g.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)).then(b64url);
+  }
+
+  /**
+   * Signs an action. payload is any JSON value; it is sent as the exact
+   * JSON text that was hashed. Resolves to the request body
+   * {payload, ts, nonce, sig}; rejects with code 'no_key' when unpaired.
+   */
+  function signAction(action, target, payload) {
+    var text = JSON.stringify(payload === undefined ? {} : payload);
+    return load().then(function (rec) {
+      if (!rec || !rec.privateKey) {
+        noKey();
+        var e = new Error('This device has no signing key. Pair it again.');
+        e.code = 'no_key';
+        throw e;
+      }
+      var ts = Date.now();
+      var nonce = randomNonce();
+      return sha256b64url(text).then(function (h) {
+        var msg = new TextEncoder().encode(canonicalAction(action, target, h, ts, nonce));
+        return g.crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, rec.privateKey, msg);
+      }).then(function (sig) {
+        return { payload: text, ts: ts, nonce: nonce, sig: b64url(sig) };
+      });
+    });
+  }
+
+  /**
+   * Signs an action and POSTs it to path. Resolves to {ok, status, data};
+   * never rejects, so callers can roll back optimistic UI.
+   */
+  function postSigned(path, action, target, payload) {
+    return signAction(action, target, payload).then(function (body) {
+      return g.fetch(path, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Pilothouse': '1' },
+        body: JSON.stringify(body)
+      }).then(function (res) {
+        if (res.status === 204) return { ok: true, status: 204, data: null };
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          return { ok: res.ok, status: res.status, data: refused(data) };
+        });
+      });
+    }).catch(function (err) {
+      return { ok: false, status: 0, data: { code: (err && err.code) || 'network', error: (err && err.message) || 'Network error' } };
+    });
+  }
+
+  /**
+   * Answers a request (0.2): behavior, optional scope, message and answers
+   * ({questionKey: answer}). Same result shape as decide().
+   */
+  function respond(id, body) {
+    return postSigned('/api/requests/' + encodeURIComponent(id) + '/respond', 'decide', id, body);
+  }
+
+  /**
+   * The short form of a public key the computer shows for it
+   * ("3318 8d65 7231 dc26"): the first 8 bytes of SHA-256 of the SPKI text.
+   */
+  function fingerprint(spki) {
+    return g.crypto.subtle.digest('SHA-256', new TextEncoder().encode(spki)).then(function (h) {
+      var x = Array.prototype.map.call(new Uint8Array(h).slice(0, 8), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+      return x.slice(0, 4) + ' ' + x.slice(4, 8) + ' ' + x.slice(8, 12) + ' ' + x.slice(12, 16);
+    });
+  }
+
+  /** A signed no-op: resolves {ok, status, data} like postSigned. */
+  function check(deviceId) {
+    return postSigned('/api/device/check', 'check', deviceId, {});
+  }
+
+  g.PilothouseKeys = {
+    load: load, generate: generate, save: save, create: create, clear: clear, canonical: canonical, decide: decide,
+    canonicalAction: canonicalAction, signAction: signAction, postSigned: postSigned, respond: respond,
+    fingerprint: fingerprint, check: check
+  };
 })(self);

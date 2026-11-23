@@ -26,14 +26,14 @@ import (
 
 	"github.com/creack/pty"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
-	"github.com/xasdta/pilothouse/internal/presence"
-	"github.com/xasdta/pilothouse/internal/service"
-	"github.com/xasdta/pilothouse/internal/tui"
-	"github.com/xasdta/pilothouse/internal/version"
-	"github.com/xasdta/pilothouse/internal/wrap"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/presence"
+	"github.com/sabr-software/pilothouse/internal/service"
+	"github.com/sabr-software/pilothouse/internal/tui"
+	"github.com/sabr-software/pilothouse/internal/version"
+	"github.com/sabr-software/pilothouse/internal/wrap"
 )
 
 var ibxT0 = time.Date(2026, 10, 22, 15, 4, 5, 0, time.UTC)
@@ -51,10 +51,13 @@ type ibxDaemon struct {
 	decides  []ibxDecideCall
 	presence []string // mode|header
 	notified int
-	refuse   bool // simulate an agent caller (403)
+	refuse   bool   // simulate an agent caller (403)
+	invalid  string // answer decisions with 400 invalid and this message
 	policy   api.PolicyStatus
 	devices  []api.Device
 	explain  api.Explain
+	pairs    int         // POST /v1/pair calls
+	pairAdds *api.Device // added to devices by POST /v1/pair
 }
 
 func ibxError(w http.ResponseWriter, status int, code, msg string) {
@@ -128,6 +131,10 @@ func (d *ibxDaemon) handler() http.Handler {
 			ibxError(w, 403, "agent_caller", "decisions are not accepted from agent processes")
 			return
 		}
+		if d.invalid != "" {
+			ibxError(w, 400, "invalid", d.invalid)
+			return
+		}
 		req, st := d.findRequest(r.PathValue("id"))
 		if st != 200 {
 			ibxError(w, 404, "not_found", "request not found")
@@ -138,7 +145,7 @@ func (d *ibxDaemon) handler() http.Handler {
 			return
 		}
 		req.Status = api.RequestDecided
-		req.Decision = &api.Decision{RequestID: req.ID, Behavior: b.Behavior, Scope: b.Scope, Message: b.Message, By: r.Header.Get(client.ClientHeader)}
+		req.Decision = &api.Decision{RequestID: req.ID, Behavior: b.Behavior, Scope: b.Scope, Message: b.Message, Answers: b.Answers, By: r.Header.Get(client.ClientHeader)}
 		ibxJSON(w, req)
 	})
 	mux.HandleFunc("GET /v1/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -233,6 +240,16 @@ func (d *ibxDaemon) handler() http.Handler {
 		defer d.mu.Unlock()
 		ibxJSON(w, d.devices)
 	})
+	mux.HandleFunc("POST /v1/pair", func(w http.ResponseWriter, r *http.Request) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.pairs++
+		if d.pairAdds != nil { // the phone pairs while setup waits
+			d.devices = append(d.devices, *d.pairAdds)
+		}
+		ibxJSON(w, api.PairStart{Code: "K7QF-M2XA-P9TT", URL: "https://mac.tail1.ts.net/pair#K7QF-M2XA-P9TT",
+			ExpiresAt: time.Now().Add(10 * time.Minute), Remote: true})
+	})
 	return mux
 }
 
@@ -291,6 +308,20 @@ func ibxEnv(t *testing.T) string {
 			}
 			return "/usr/bin/" + n, nil
 		}
+	}
+	{
+		v := inboxShellNoise
+		save(func() { inboxShellNoise = v })
+		inboxShellNoise = func(context.Context) (string, string, error) { return "/bin/zsh", "", nil }
+	}
+	{
+		// Setup and demo look for Tailscale and may open a browser: never
+		// the real ones in tests.
+		v1, v2, v3 := rmtTailscale, rmtOpenBrowser, tgReadSecret
+		save(func() { rmtTailscale, rmtOpenBrowser, tgReadSecret = v1, v2, v3 })
+		rmtTailscale = (&rmtFakeTS{}).exec()
+		rmtOpenBrowser = func(string) error { return errors.New("no browser in tests") }
+		tgReadSecret = func() (string, error) { return "", errors.New("no terminal in tests") }
 	}
 	{
 		v := inboxHolders
@@ -768,6 +799,7 @@ type ibxAdapter struct {
 	installed bool // agent present on the machine
 	hooks     bool // our hooks installed
 	installs  []adapters.InstallOptions
+	path      string // settings file Status reports; default /home/dev/.claude/settings.json
 }
 
 func (a *ibxAdapter) Kind() api.AgentKind      { return a.kind }
@@ -807,7 +839,11 @@ func (a *ibxAdapter) UninstallHooks(adapters.InstallOptions) (adapters.Change, e
 func (a *ibxAdapter) Status(adapters.InstallOptions) (adapters.HookStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return adapters.HookStatus{Installed: a.hooks, Current: a.hooks, Events: make([]string, 9), Path: "/home/dev/.claude/settings.json"}, nil
+	p := a.path
+	if p == "" {
+		p = "/home/dev/.claude/settings.json"
+	}
+	return adapters.HookStatus{Installed: a.hooks, Current: a.hooks, Events: make([]string, 9), Path: p}, nil
 }
 
 func TestInboxService(t *testing.T) {
@@ -899,6 +935,116 @@ func TestInboxDoctor(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &checks); err != nil || len(checks) < 8 {
 		t.Fatalf("json: %v\n%s", err, out)
 	}
+}
+
+// A shell that prints on `$SHELL -c true` corrupts Codex hook replies;
+// doctor warns when Codex is installed.
+func TestInboxDoctorShellNoise(t *testing.T) {
+	ibxStart(t)
+	codex := &ibxAdapter{kind: api.AgentCodex, name: "Codex", installed: true, hooks: true}
+	inboxAdapters = func() []adapters.Adapter { return []adapters.Adapter{codex} }
+	out, _ := ibxRun(t, "", "doctor")
+	ibxContains(t, out, "✓ shell", "/bin/zsh -c true` prints nothing")
+
+	inboxShellNoise = func(context.Context) (string, string, error) { return "/bin/zsh", "Welcome back!", nil }
+	out, _ = ibxRun(t, "", "doctor")
+	ibxContains(t, out, "! shell", `prints "Welcome back!"`, "Codex can't read hook replies", "~/.zshenv")
+
+	// Without Codex the check is skipped.
+	codex.installed = false
+	out, _ = ibxRun(t, "", "doctor")
+	if strings.Contains(out, "shell") {
+		t.Fatalf("shell check without Codex:\n%s", out)
+	}
+}
+
+// The real probe: a shell whose startup prints is caught.
+func TestShellNoiseProbe(t *testing.T) {
+	dir := t.TempDir()
+	sh := filepath.Join(dir, "noisysh")
+	if err := os.WriteFile(sh, []byte("#!/bin/sh\necho hello from zshenv\nexec /bin/sh \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHELL", sh)
+	if _, noise, err := shellNoise(context.Background()); err != nil || noise != "hello from zshenv" {
+		t.Fatalf("noise=%q err=%v", noise, err)
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	if _, noise, err := shellNoise(context.Background()); err != nil || noise != "" {
+		t.Fatalf("quiet shell: noise=%q err=%v", noise, err)
+	}
+}
+
+// Hooks that call a missing binary or a versioned Homebrew Cellar path are
+// reported as stale.
+func TestInboxDoctorStaleHooks(t *testing.T) {
+	ibxStart(t)
+	dir := t.TempDir()
+	cellar := filepath.Join(dir, "homebrew", "Cellar", "pilothouse", "0.1.1", "bin", "pilothouse")
+	if err := os.MkdirAll(filepath.Dir(cellar), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cellar, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(dir, "settings.json")
+	write := func(bin string) {
+		body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"'` + bin + `' hook claude"}]}]}}`
+		if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claude := &ibxAdapter{kind: api.AgentClaude, name: "Claude Code", installed: true, hooks: true, path: settings}
+	inboxAdapters = func() []adapters.Adapter { return []adapters.Adapter{claude} }
+
+	write(filepath.Join(dir, "gone", "pilothouse"))
+	out, err := ibxRun(t, "", "doctor")
+	if err == nil {
+		t.Fatalf("missing hook binary must fail doctor:\n%s", out)
+	}
+	ibxContains(t, out, "✗ hooks: Claude Code", "stale", "doesn't exist")
+
+	write(cellar)
+	out, _ = ibxRun(t, "", "doctor")
+	ibxContains(t, out, "! hooks: Claude Code", "stale", "versioned Homebrew path")
+}
+
+// Setup records the stable (unresolved) binary path, e.g. Homebrew's
+// bin/pilothouse symlink into the Cellar; doctor must not call that a
+// different binary from the one on PATH.
+func TestSamePathResolvesSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "Cellar", "pilothouse")
+	link := filepath.Join(dir, "bin", "pilothouse")
+	for _, d := range []string{filepath.Dir(real), filepath.Dir(link)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(real, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, []byte("y"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(link, real) || !samePath(real, link) || !samePath(link, link) {
+		t.Fatal("symlink and target must be the same binary")
+	}
+	if samePath(link, other) || samePath("/opt/a/pilothouse", "/opt/b/pilothouse") {
+		t.Fatal("different binaries reported as the same")
+	}
+}
+
+// A different pilothouse first on PATH is still reported.
+func TestInboxDoctorOtherBinaryOnPath(t *testing.T) {
+	ibxStart(t)
+	inboxLookPath = func(n string) (string, error) { return "/usr/local/bin/" + n, nil }
+	out, _ := ibxRun(t, "", "doctor")
+	ibxContains(t, out, "! binary", "on your PATH is /usr/local/bin/pilothouse")
 }
 
 func TestInboxDoctorDaemonDown(t *testing.T) {
@@ -1006,7 +1152,7 @@ func ibxBinary(t *testing.T) string {
 			return
 		}
 		ibxBin = filepath.Join(dir, "pilothouse")
-		out, err := exec.Command("go", "build", "-o", ibxBin, "github.com/xasdta/pilothouse/cmd/pilothouse").CombinedOutput()
+		out, err := exec.Command("go", "build", "-o", ibxBin, "github.com/sabr-software/pilothouse/cmd/pilothouse").CombinedOutput()
 		if err != nil {
 			ibxBinErr = fmt.Errorf("%v\n%s", err, out)
 		}
@@ -1105,4 +1251,37 @@ func ibxQueries(b []byte) string {
 		}
 	}
 	return ""
+}
+
+func TestNotifyChannelsOnlyListsWhatCanDeliver(t *testing.T) {
+	saved := desktopLookPath
+	desktopLookPath = func(string) (string, error) { return "", errors.New("not installed") }
+	t.Cleanup(func() { desktopLookPath = saved })
+	home := t.TempDir()
+	t.Setenv("PILOTHOUSE_HOME", home)
+	t.Setenv("PILOTHOUSE_USER_HOME", t.TempDir())
+	run, err := os.MkdirTemp("/tmp", "ag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(run) })
+	t.Setenv("PILOTHOUSE_RUN_DIR", run) // no daemon: no paired devices to count
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("notify:\n  desktop: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ch := notifyChannels(context.Background()); len(ch) != 0 {
+		t.Fatalf("no desktop, no devices, no ntfy: want no channels, got %v", ch)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("notify:\n  desktop: false\n  ntfy:\n    topic: t1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ch := notifyChannels(context.Background()); len(ch) != 1 || ch[0] != "ntfy topic t1" {
+		t.Fatalf("want only ntfy, got %v", ch)
+	}
+}
+
+// Tests that expect a desktop channel must not depend on the machine having
+// notify-send (CI runners don't).
+func init() {
+	desktopLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 }

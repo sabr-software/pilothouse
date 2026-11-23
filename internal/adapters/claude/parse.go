@@ -4,9 +4,9 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/adapters/hookkit"
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/adapters/hookkit"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // kinds maps Claude Code hook events to Pilothouse's. PostToolUseFailure is a
@@ -37,7 +37,10 @@ func (Adapter) ParseHook(env adapters.HookEnvelope) (adapters.HookEvent, error) 
 		kind = adapters.HookUnknown
 	}
 	ev := p.HookEvent(kind)
-	if p.ToolName != "" {
+	switch {
+	case asksPerson(p.ToolName):
+		describeAsk(&ev, env.Payload)
+	case p.ToolName != "":
 		describeTool(&ev)
 	}
 	return ev, nil
@@ -54,6 +57,12 @@ func describeTool(ev *adapters.HookEvent) {
 		ev.ToolKind = api.ToolShell
 		ev.Command = field("command")
 		ev.Summary = "Run: " + hookkit.OneLine(ev.Command, 160)
+		// An apply_patch heredoc (Codex-style patch tools on PATH) names
+		// the files it edits; path rules must see them. The call stays a
+		// shell command: Claude runs it through the shell.
+		if paths, _ := hookkit.ShellPatch(ev.Command, ev.Cwd); len(paths) > 0 {
+			ev.Paths = paths
+		}
 	case "Edit", "MultiEdit", "Write", "NotebookEdit":
 		ev.ToolKind = api.ToolEdit
 		p := field("file_path")

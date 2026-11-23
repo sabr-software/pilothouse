@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // ScrollbackSize is how much recent output a holder keeps for `--replay`.
@@ -77,6 +77,10 @@ func KindFromCommand(cmd string) api.AgentKind {
 		return api.AgentClaude
 	case "codex":
 		return api.AgentCodex
+	case "opencode":
+		return api.AgentOpenCode
+	case "grok", "grok-build":
+		return api.AgentGrok
 	}
 	return api.AgentGeneric
 }

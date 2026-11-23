@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // ---- grants ----
@@ -21,6 +21,14 @@ func (tx *Tx) InsertGrant(ctx context.Context, g api.Grant) error {
 		g.ID, g.SessionID, g.Tool, g.Prefix, g.DecisionBy, nanos(g.CreatedAt))
 	if err != nil {
 		return fmt.Errorf("insert grant: %w", err)
+	}
+	return nil
+}
+
+// DeleteGrants removes a session's grants: they end with the session.
+func (tx *Tx) DeleteGrants(ctx context.Context, sessionID string) error {
+	if _, err := tx.q.ExecContext(ctx, `DELETE FROM grants WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("delete grants: %w", err)
 	}
 	return nil
 }

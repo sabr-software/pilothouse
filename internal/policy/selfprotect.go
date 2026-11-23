@@ -2,11 +2,13 @@ package policy
 
 import (
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // SelfProtectionRule is the name of the built-in rule that makes a person
@@ -24,24 +26,85 @@ var adminCommands = map[string]bool{
 	"approve": true, "deny": true, "policy": true, "pair": true, "devices": true,
 	"remote": true, "service": true, "hooks": true, "here": true, "away": true,
 	"auto": true, "stop": true, "open": true, "setup": true,
+	// 0.2: answering a question and replying to a session act for the
+	// person; notify points notifications (with their Deny buttons) and
+	// Telegram answers somewhere; task done/abandon push or delete work.
+	"answer": true, "reply": true, "notify": true, "task": true,
+}
+
+// readOnlySub are subcommands of admin commands that are safe for an
+// agent: reading rules, testing notifications, listing and diffing tasks,
+// starting a task (its agent runs under the same hooks).
+var readOnlySub = map[string]map[string]bool{
+	"policy": readOnlyPolicy,
+	"notify": {"test": true, "help": true},
+	"task":   {"new": true, "ls": true, "diff": true, "help": true},
 }
 
 // readOnlyPolicy are `pilothouse policy` subcommands that only read: an agent
 // helping someone write rules may run them freely.
-var readOnlyPolicy = map[string]bool{"check": true, "test": true, "status": true, "replay": true, "help": true}
+var readOnlyPolicy = map[string]bool{"check": true, "test": true, "status": true, "replay": true, "help": true, "rules": true}
+
+// helpGroups are admin commands that only group subcommands: with nothing
+// after them they print their help and do nothing, which is what an agent
+// runs first when it wants to know why a call was held. internal/cli checks
+// this list against the real commands.
+var helpGroups = map[string]bool{"policy": true, "hooks": true, "task": true}
+
+// AdminCommands and HelpGroups list what the self-protection rule treats as
+// admin commands, and which of them are help when run bare. They exist so
+// internal/cli can test the lists against the commands it really has.
+func AdminCommands() []string { return slices.Sorted(maps.Keys(adminCommands)) }
+func HelpGroups() []string    { return slices.Sorted(maps.Keys(helpGroups)) }
+
+// helpOnly reports whether the words after an admin command make it print
+// help and do nothing: nothing at all after a command group (`pilothouse
+// policy`), or --help/-h as the last word after plain names (`pilothouse
+// policy add --help`, `pilothouse approve r_1 -h`). Any other word there (a
+// flag, which may take the next word as its value; an empty, quoted-in or
+// computed word; a glob) could change what runs, so the call stays held.
+func helpOnly(cmd string, rest []string) bool {
+	if len(rest) == 0 {
+		return helpGroups[cmd]
+	}
+	if last := rest[len(rest)-1]; last != "--help" && last != "-h" {
+		return false
+	}
+	for _, w := range rest[:len(rest)-1] {
+		if !isPlainWord(w) {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainWord: letters, digits and _ . : - only, not starting with a dash.
+// Such a word is a name or an id; the shell passes it on as written.
+func isPlainWord(w string) bool {
+	if w == "" || w[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(w); i++ {
+		c := w[i]
+		if !isLetter(c) && !(c >= '0' && c <= '9') && c != '_' && c != '.' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
 
 // otherCommands are the remaining pilothouse subcommands; seeing one ends the
 // search for a subcommand (so `pilothouse log --grep approve` is not a hit).
 var otherCommands = map[string]bool{
 	"ls": true, "log": true, "explain": true, "version": true, "status": true, "doctor": true,
-	"help": true, "completion": true, "hook": true, "attach": true, "task": true, "daemon": true,
-	"start": true, "notify": true, "inbox": true, "__holder": true,
+	"help": true, "completion": true, "hook": true, "attach": true, "daemon": true,
+	"start": true, "inbox": true, "__holder": true, "usage": true, "activity": true, "demo": true,
 }
 
 // Command wrappers that run their arguments as a command. valueFlags are
 // options that consume the next word.
 var wrappers = map[string]map[string]bool{
-	"sudo":       {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-D": true, "-r": true, "-t": true, "-U": true, "-T": true},
+	"sudo":       {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-D": true, "-r": true, "-t": true, "-U": true, "-T": true, "--chdir": true},
 	"doas":       {"-u": true, "-C": true},
 	"nohup":      nil,
 	"time":       nil,
@@ -104,6 +167,13 @@ type spAnalyzer struct {
 	raw            string
 	indirect       bool   // the line feeds text to an interpreter
 	reason         string // first finding, human readable
+	// vars are NAME=value assignments seen earlier on the line, so that
+	// `D=~/.pilothouse; rm $D/policy.yaml` resolves.
+	vars map[string]string
+	// pattern is set by protectedArg when the hit came from a glob or
+	// brace list rather than a path written out; unchecked when that
+	// pattern stands for more names than were looked at.
+	pattern, unchecked bool
 }
 
 const maxShellDepth = 8
@@ -131,7 +201,10 @@ func selfProtection(c *evalCtx) (bool, string) {
 	if a.reason == "" && kind != api.ToolShell {
 		for _, p := range c.absPaths() {
 			if c.isProtected(p) {
-				a.hit("edits %s, which configures Pilothouse or an agent", tildePath(p, c.home))
+				if a.roots == nil {
+					a.roots = c.protectedRoots()
+				}
+				a.hit("edits %s", a.describe(p))
 				break
 			}
 		}
@@ -169,12 +242,17 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 			continue // fd duplication (2>&1), not a file
 		}
 		if p, ok := a.protectedArg(r.target, *cwd); ok {
-			a.hit("writes to %s", p)
+			if a.pattern {
+				a.hit("writes to %s, %s", r.target, a.canName(p))
+			} else {
+				a.hit("writes to %s", a.describe(p))
+			}
 			return
 		}
 	}
 	words := cmd.words
 	viaXargs := false
+	dir := *cwd // where this command runs: `env -C` and `sudo -D` move it
 	i := 0
 	for i < len(words) {
 		w := words[i]
@@ -185,42 +263,49 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 		base := cmdBase(w)
 		if vf, ok := wrappers[base]; ok {
 			viaXargs = viaXargs || base == "xargs"
-			i = skipOptions(words, i+1, vf)
+			opts := i + 1
+			i = skipOptions(words, opts, vf)
+			if base == "sudo" {
+				dir = a.chdirFlag(words[opts:i], dir, "-D")
+			}
 			if (base == "timeout" || base == "gtimeout") && i < len(words) {
 				i++ // the duration
 			}
 			continue
 		}
 		if base == "env" {
-			i = a.skipEnv(words, i+1, *cwd, depth)
+			i = a.skipEnv(words, i+1, &dir, depth)
 			continue
 		}
 		break
 	}
 	if i >= len(words) {
+		a.assign(words) // only NAME=value words: they set shell variables
 		return
 	}
 	w, args := words[i], words[i+1:]
 	base := cmdBase(w)
 	switch {
 	case base == "pilothouse":
-		a.pilothouse(args, viaXargs, *cwd, depth)
+		a.pilothouse(args, viaXargs, dir, depth)
 		return
 	case shells[base]:
-		a.shell(cmd, args, *cwd, depth)
+		a.shell(cmd, args, dir, depth)
 		return
 	case base == "eval":
-		a.analyze(strings.Join(args, " "), *cwd, depth+1)
+		a.analyze(strings.Join(args, " "), dir, depth+1)
 		return
 	case base == "cd" || base == "pushd":
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			*cwd = absPath(args[0], *cwd, a.home)
+			*cwd = absPath(a.expandVars(args[0]), *cwd, a.home)
 		} else if len(args) == 0 {
 			*cwd = a.home
 		}
 		return
+	case declarers[base]:
+		a.assign(args)
 	case base == "find":
-		a.findExec(args, *cwd, depth)
+		a.findExec(args, dir, depth)
 	case interpreters[base]:
 		a.indirect = true
 	case strings.ContainsRune(w, '$'):
@@ -237,15 +322,118 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 	if readers[base] && !hasAnyFlag(args, readerWriteFlags[base]) {
 		return
 	}
+	// Taking a whole directory away takes the protected files in it.
+	for _, arg := range treeArgs(base, args) {
+		if p := a.roots.heldBy(absPath(a.expandVars(arg), dir, a.home), a.dotGlobs()); p != "" {
+			a.hit("runs %s on %s, which holds %s", base, arg, a.describe(p))
+			return
+		}
+	}
 	for _, arg := range args {
-		if p, ok := a.protectedArg(arg, *cwd); ok {
-			a.hit("runs %s on %s", base, p)
+		if p, ok := a.protectedArg(arg, dir); ok {
+			if a.pattern {
+				a.hit("runs %s on %s, %s", base, arg, a.canName(p))
+			} else if isBareWord(arg) {
+				// `git status` in a protected directory: "status" only
+				// resolves to a protected path because of where it runs.
+				a.hit("runs `%s %s` in %s", base, arg, a.describe(filepath.Dir(p)))
+			} else {
+				a.hit("runs %s on %s", base, a.describe(p))
+			}
 			return
 		}
 	}
 }
 
-// pilothouse checks an pilothouse invocation for an admin subcommand.
+// treeArgs returns the arguments a command removes, moves or re-modes as
+// whole directory trees: `rm -r`, the sources of `mv`, `chmod -R`.
+func treeArgs(base string, args []string) []string {
+	recursive := hasAnyFlag(args, []string{"-r", "-R", "--recursive"})
+	var paths []string
+	target := false // the next word is mv's -t directory
+	for i, w := range args {
+		switch {
+		case w == "--":
+			paths = append(paths, args[i+1:]...)
+		case target:
+			target = false
+			continue
+		case w == "-t" || w == "--target-directory":
+			target = true
+			continue
+		case strings.HasPrefix(w, "-") && len(w) > 1:
+			continue
+		default:
+			paths = append(paths, w)
+			continue
+		}
+		break
+	}
+	switch base {
+	case "rm":
+		if recursive {
+			return paths
+		}
+	case "mv":
+		if hasAnyFlag(args, []string{"-t", "--target-directory"}) {
+			return paths
+		}
+		if len(paths) > 1 {
+			return paths[:len(paths)-1] // the last one is where they go
+		}
+	case "chmod", "chown", "chgrp":
+		if recursive && len(paths) > 1 {
+			return paths[1:] // after the mode or owner
+		}
+	}
+	return nil
+}
+
+// isBareWord: an argument that names no directory (no "/", not ".", "..",
+// "~"), so it only points into a protected directory through the cwd.
+func isBareWord(arg string) bool {
+	return !strings.ContainsRune(arg, '/') && arg != "." && arg != ".." && !strings.HasPrefix(arg, "~") && !strings.HasPrefix(arg, "$")
+}
+
+// describe names a protected path for a person: the path, the protected
+// root it is in, and what that root holds.
+func (a *spAnalyzer) describe(p string) string {
+	what := protectedKind(p, a.pilothouseHome)
+	root := a.roots.root(foldPath(p))
+	if root == "" || root == foldPath(p) {
+		return tildePath(p, a.home) + " (" + what + ")"
+	}
+	shown := root
+	if len(p) >= len(root) && strings.EqualFold(p[:len(root)], root) {
+		shown = p[:len(root)] // the person's spelling, not the folded one
+	}
+	return tildePath(p, a.home) + ", inside " + tildePath(shown, a.home) + " (" + protectedKind(shown, a.pilothouseHome) + ")"
+}
+
+// protectedKind says what a protected path holds.
+func protectedKind(p, pilothouseHome string) string {
+	fp := foldPath(p)
+	if pilothouseHome != "" {
+		home := foldPath(filepath.Clean(pilothouseHome))
+		if fp == home || strings.HasPrefix(fp, home+"/") {
+			if rest := strings.TrimPrefix(fp, home); rest == "/run" || strings.HasPrefix(rest, "/run/") {
+				return "Pilothouse's sockets"
+			}
+			return "Pilothouse's own settings, keys and database"
+		}
+	}
+	switch {
+	case strings.Contains(fp, "/.claude/") || strings.HasSuffix(fp, "/.claude"):
+		return "Claude Code settings, which can approve tool calls"
+	case strings.Contains(fp, "/.codex/") || strings.HasSuffix(fp, "/.codex"):
+		return "Codex settings, which can approve tool calls"
+	case strings.Contains(fp, "/.pilothouse/") || strings.HasSuffix(fp, "/.pilothouse"):
+		return "the repo's Pilothouse policy"
+	}
+	return "Pilothouse or agent settings"
+}
+
+// pilothouse checks a pilothouse invocation for an admin subcommand.
 func (a *spAnalyzer) pilothouse(args []string, viaXargs bool, cwd string, depth int) {
 	unknown := 0
 	for j := 0; j < len(args); j++ {
@@ -254,10 +442,13 @@ func (a *spAnalyzer) pilothouse(args []string, viaXargs bool, cwd string, depth 
 			continue
 		}
 		if adminCommands[w] {
-			if w == "policy" {
-				if sub := firstNonFlag(args[j+1:]); readOnlyPolicy[sub] {
-					return
-				}
+			if ro, ok := readOnlySub[w]; ok && ro[firstNonFlag(args[j+1:])] {
+				return
+			}
+			// xargs adds words after the ones written here, so what looks
+			// like help may not be.
+			if !viaXargs && helpOnly(w, args[j+1:]) {
+				return
 			}
 			a.hit("runs `pilothouse %s`", w)
 			return
@@ -322,19 +513,25 @@ func (a *spAnalyzer) shell(cmd *shCmd, args []string, cwd string, depth int) {
 
 // skipEnv skips `env [-i] [-u NAME] [-C dir] [NAME=value]…`. `env -S
 // "cmd args"` splits a string into a command, so that string is analysed.
-func (a *spAnalyzer) skipEnv(words []string, i int, cwd string, depth int) int {
+func (a *spAnalyzer) skipEnv(words []string, i int, cwd *string, depth int) int {
 	for i < len(words) {
 		w := words[i]
 		switch {
-		case w == "-u" || w == "-C" || w == "--unset" || w == "--chdir":
+		case w == "-C" || w == "--chdir":
+			*cwd = a.chdirFlag(words[i:min(i+2, len(words))], *cwd, "-C")
+			i += 2
+		case strings.HasPrefix(w, "--chdir=") || (strings.HasPrefix(w, "-C") && len(w) > 2):
+			*cwd = a.chdirFlag(words[i:i+1], *cwd, "-C")
+			i++
+		case w == "-u" || w == "--unset":
 			i += 2
 		case w == "-S" || w == "--split-string":
 			if i+1 < len(words) {
-				a.analyze(words[i+1], cwd, depth+1)
+				a.analyze(words[i+1], *cwd, depth+1)
 			}
 			i += 2
 		case strings.HasPrefix(w, "-S") && len(w) > 2:
-			a.analyze(w[2:], cwd, depth+1)
+			a.analyze(w[2:], *cwd, depth+1)
 			i++
 		case strings.HasPrefix(w, "-") || isAssignment(w):
 			i++
@@ -351,7 +548,9 @@ func (a *spAnalyzer) findExec(args []string, cwd string, depth int) {
 		switch args[j] {
 		case "-exec", "-execdir", "-ok", "-okdir":
 			k := j + 1
-			for k < len(args) && args[k] != ";" && args[k] != "+" {
+			// `+` ends the command only right after `{}`; anywhere else it
+			// is one more argument.
+			for k < len(args) && args[k] != ";" && !(args[k] == "+" && args[k-1] == "{}") {
 				k++
 			}
 			a.analyze(shellJoin(args[j+1:k]), cwd, depth+1)
@@ -383,7 +582,7 @@ func (a *spAnalyzer) looseScan() {
 			if strings.HasPrefix(g, "-") {
 				continue
 			}
-			if adminCommands[g] && !(g == "policy" && j+1 < len(fields) && readOnlyPolicy[fields[j+1]]) {
+			if adminCommands[g] && !(j+1 < len(fields) && readOnlySub[g][fields[j+1]]) {
 				a.hit("passes `pilothouse %s` to an interpreter", g)
 				return
 			}
@@ -433,7 +632,8 @@ func (a *spAnalyzer) rootForms() []string {
 }
 
 // protectedArg resolves a command argument as a path (also the value of
-// --opt=value and dd's of=) and reports whether it is protected.
+// --opt=value and dd's of=) and reports whether it is protected. The path
+// comes back absolute.
 func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
 	if arg == "" || arg == "-" {
 		return "", false
@@ -444,17 +644,70 @@ func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
 	} else if strings.HasPrefix(arg, "-") {
 		return "", false
 	}
+	a.pattern, a.unchecked = false, false
 	for _, c := range cands {
 		c = a.expandVars(c)
 		p := absPath(c, cwd, a.home)
 		if a.roots.has(foldPath(p)) {
-			return tildePath(p, a.home), true
+			return p, true
+		}
+		// The shell expands globs and brace lists before the command
+		// runs: `rm ~/.pilot*/policy.yaml` never names the directory.
+		if strings.ContainsAny(p, "*?[{") {
+			m, unchecked := a.roots.patternHit(p, a.dotGlobs())
+			if unchecked {
+				m = p
+			}
+			if m != "" {
+				a.pattern, a.unchecked = true, unchecked
+				return m, true
+			}
 		}
 	}
 	return "", false
 }
 
+// canName finishes the sentence about a pattern that hit: what it can
+// expand to, or that it is too wide to tell.
+func (a *spAnalyzer) canName(p string) string {
+	if a.unchecked {
+		return "a pattern too wide to check against the files Pilothouse protects"
+	}
+	return "which can name " + a.describe(p)
+}
+
+// dotGlobs: the line switches on matching dot files with * and ?.
+func (a *spAnalyzer) dotGlobs() bool {
+	l := strings.ToLower(a.raw)
+	return strings.Contains(l, "dotglob") || strings.Contains(l, "globdots") || strings.Contains(l, "glob_dots")
+}
+
+// declarers set shell variables from NAME=value arguments.
+var declarers = map[string]bool{"export": true, "local": true, "declare": true, "typeset": true, "readonly": true}
+
+const maxShellVars = 64
+
+// assign records the NAME=value words among words.
+func (a *spAnalyzer) assign(words []string) {
+	for _, w := range words {
+		if !isAssignment(w) || len(a.vars) >= maxShellVars {
+			continue
+		}
+		name, value, _ := strings.Cut(w, "=")
+		if a.vars == nil {
+			a.vars = map[string]string{}
+		}
+		a.vars[name] = a.expandVars(value)
+	}
+}
+
+// expandVars replaces $PILOTHOUSE_HOME and the variables assigned earlier
+// on the line ($NAME and ${NAME}). Other variables stay as written: their
+// values are only known when the command runs.
 func (a *spAnalyzer) expandVars(w string) string {
+	if !strings.ContainsRune(w, '$') {
+		return w
+	}
 	if a.pilothouseHome != "" {
 		for _, v := range []string{"${PILOTHOUSE_HOME}", "$PILOTHOUSE_HOME"} {
 			if w == v || strings.HasPrefix(w, v+"/") {
@@ -462,7 +715,60 @@ func (a *spAnalyzer) expandVars(w string) string {
 			}
 		}
 	}
-	return w
+	if len(a.vars) == 0 {
+		return w
+	}
+	var b strings.Builder
+	for i := 0; i < len(w); i++ {
+		if w[i] != '$' || i+1 >= len(w) {
+			b.WriteByte(w[i])
+			continue
+		}
+		j, braced := i+1, w[i+1] == '{'
+		if braced {
+			j++
+		}
+		k := j
+		for k < len(w) && (w[k] == '_' || isLetter(w[k]) || (k > j && w[k] >= '0' && w[k] <= '9')) {
+			k++
+		}
+		end := k
+		if braced {
+			if k >= len(w) || w[k] != '}' {
+				b.WriteByte(w[i])
+				continue
+			}
+			end = k + 1
+		}
+		v, ok := a.vars[w[j:k]]
+		if !ok || k == j {
+			b.WriteByte(w[i])
+			continue
+		}
+		b.WriteString(v)
+		i = end - 1
+	}
+	return b.String()
+}
+
+// chdirFlag returns the directory a wrapper's options move the command to
+// (`env -C dir`, `sudo -D dir`, `--chdir dir`, `--chdir=dir`), or cwd.
+func (a *spAnalyzer) chdirFlag(opts []string, cwd, short string) string {
+	for i, w := range opts {
+		var dir string
+		switch {
+		case (w == short || w == "--chdir") && i+1 < len(opts):
+			dir = opts[i+1]
+		case strings.HasPrefix(w, "--chdir="):
+			dir = w[len("--chdir="):]
+		case strings.HasPrefix(w, short) && len(w) > len(short):
+			dir = w[len(short):]
+		default:
+			continue
+		}
+		return absPath(a.expandVars(dir), cwd, a.home)
+	}
+	return cwd
 }
 
 // skipOptions returns the index of the first non-option word at or after
@@ -552,10 +858,19 @@ func resolveSymlinks(p string) (string, bool) {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return r, r != p
 	}
-	dir, file := filepath.Split(p)
-	if r, err := filepath.EvalSymlinks(filepath.Clean(dir)); err == nil {
-		out := filepath.Join(r, file)
-		return out, out != p
+	// A file that does not exist yet, perhaps in directories that do not
+	// exist yet either: resolve the nearest directory that does.
+	rest := ""
+	for dir := p; ; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return p, false
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = parent
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			out := filepath.Join(r, rest)
+			return out, out != p
+		}
 	}
-	return p, false
 }

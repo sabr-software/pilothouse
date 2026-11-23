@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/core"
-	"github.com/xasdta/pilothouse/internal/paths"
-	"github.com/xasdta/pilothouse/internal/policy"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/policy"
 )
 
 const fakeKind api.AgentKind = "fake"
@@ -41,12 +41,13 @@ func (fakeAdapter) ParseHook(env adapters.HookEnvelope) (adapters.HookEvent, err
 }
 
 type fakeOutcome struct {
-	Behavior api.Behavior `json:"behavior"`
-	Message  string       `json:"message"`
+	Behavior api.Behavior      `json:"behavior"`
+	Message  string            `json:"message"`
+	Answers  map[string]string `json:"answers,omitempty"`
 }
 
 func (fakeAdapter) EncodeResponse(_ adapters.HookEvent, out adapters.HookOutcome) adapters.HookResponse {
-	b, _ := json.Marshal(fakeOutcome{Behavior: out.Behavior, Message: out.Message})
+	b, _ := json.Marshal(fakeOutcome{Behavior: out.Behavior, Message: out.Message, Answers: out.Answers})
 	return adapters.HookResponse{Stdout: string(b)}
 }
 
@@ -106,6 +107,7 @@ func (p *fakePolicy) Evaluate(in policy.Input) policy.Result {
 }
 func (p *fakePolicy) Status() api.PolicyStatus { return api.PolicyStatus{Rules: len(p.rules)} }
 func (p *fakePolicy) Changed() bool            { return false }
+func (p *fakePolicy) Reload() api.PolicyStatus { return p.Status() }
 
 // recNotifier records notifications.
 type recNotifier struct {
@@ -207,7 +209,10 @@ func (h *harness) start(tb testing.TB) {
 		Notifier:           h.notes,
 		Log:                slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		PollInterval:       20 * time.Millisecond,
+		HerdrNamesEvery:    -1, // never the person's own herdr; tests call syncHerdrNames
+		NotifyGrace:        -1,
 		DisableUpdateCheck: true,
+		keepAwake:          newFakeAwake().runner(), // never a real caffeinate in tests
 	}
 	if h.opts != nil {
 		h.opts(&opts)
@@ -261,8 +266,16 @@ func (h *harness) hookErr(ctx context.Context, ev adapters.HookEvent) (fakeOutco
 	return h.hookEnv(ctx, ev, nil)
 }
 
+// fakeAgentAncestors is the shim's process chain: sh under fake agent 4242.
+var fakeAgentAncestors = []adapters.Proc{{PID: 4300, PPID: 4242, Comm: "sh"}, {PID: 4242, PPID: 1, Comm: "fakeagent"}}
+
 // hookEnv is hookErr with the shim's allow-listed environment.
 func (h *harness) hookEnv(ctx context.Context, ev adapters.HookEvent, env map[string]string) (fakeOutcome, error) {
+	return h.hookFrom(ctx, ev, env, fakeAgentAncestors)
+}
+
+// hookFrom is hookEnv from an explicit process chain.
+func (h *harness) hookFrom(ctx context.Context, ev adapters.HookEvent, env map[string]string, ancestors []adapters.Proc) (fakeOutcome, error) {
 	if ev.AgentSessionID == "" {
 		ev.AgentSessionID = "vendor-1"
 	}
@@ -272,8 +285,9 @@ func (h *harness) hookEnv(ctx context.Context, ev adapters.HookEvent, env map[st
 	payload, _ := json.Marshal(ev)
 	resp, err := h.c.Hook(ctx, adapters.HookEnvelope{
 		Agent: fakeKind, Payload: payload, ShimPID: 5000, Cwd: ev.Cwd, Env: env,
-		Ancestors:  []adapters.Proc{{PID: 4300, PPID: 4242, Comm: "sh"}, {PID: 4242, PPID: 1, Comm: "fakeagent"}},
-		ReceivedAt: time.Now(),
+		PilothouseSessionID: env["PILOTHOUSE_SESSION_ID"], // as the shim forwards it
+		Ancestors:           ancestors,
+		ReceivedAt:          time.Now(),
 	})
 	if err != nil {
 		return fakeOutcome{}, err

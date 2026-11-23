@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -11,12 +12,13 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/core"
 )
 
 func isolate(t *testing.T) {
@@ -109,7 +111,7 @@ func TestNotifyNeverBlocks(t *testing.T) {
 	fast := &fakeChannel{name: "fast", remote: true}
 	n := NewWith(nil, 50*time.Millisecond, slow, fast)
 	start := time.Now()
-	for i := 0; i < queueSize*3; i++ {
+	for i := 0; i < urgentQueueSize*2; i++ {
 		_ = n.Notify(context.Background(), core.Notification{Kind: core.NotifyRequest, Request: sampleRequest(), Remote: true})
 	}
 	if el := time.Since(start); el > 200*time.Millisecond {
@@ -125,7 +127,7 @@ func TestNotifyNeverBlocks(t *testing.T) {
 	}
 	close(slow.block)
 	n.Close()
-	if slow.count() > queueSize+1 {
+	if slow.count() > urgentQueueSize+1 {
 		t.Fatalf("slow channel got %d; queue must be bounded", slow.count())
 	}
 }
@@ -176,6 +178,25 @@ func TestText(t *testing.T) {
 	}
 }
 
+// A notification prints text as it is, so an agent's Markdown marks go.
+func TestPreview(t *testing.T) {
+	for in, want := range map[string]string{
+		"titled **\"Pilothouse test\"**. Click it":   `titled "Pilothouse test". Click it`,
+		"**Done.** Ran `go test` and **all** passed": "Done. Ran go test and all passed",
+		"2**3 and 4**5 stay":                         "2**3 and 4**5 stay",
+		"a ** b ** c":                                "a ** b ** c",
+		"one `tick stays":                            "one `tick stays",
+		"line one\n\n**line two**":                   "line one line two",
+	} {
+		if got := Preview(in, 160); got != want {
+			t.Errorf("%q → %q, want %q", in, got, want)
+		}
+	}
+	if got := Preview("**"+strings.Repeat("a", 200)+"**", 20); strings.Contains(got, "*") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("cut after the marks go: %q", got)
+	}
+}
+
 func TestDesktopCommandEscaping(t *testing.T) {
 	hostile := `"; do shell script "rm -rf ~" --` + "\n" + `end run`
 	name, args := DesktopCommand("darwin", "Claude Code · repo", hostile, nil)
@@ -215,6 +236,167 @@ func TestDesktopCommandEscaping(t *testing.T) {
 	}
 }
 
+// TestDesktopClickOpensPage: with terminal-notifier installed, a click
+// opens the request, session or task in the web app, and one that can't
+// notify (terminal-notifier 3 before macOS allows it) falls back to
+// osascript.
+func TestDesktopClickOpensPage(t *testing.T) {
+	var ran [][]string
+	fail := false
+	d := &Desktop{GOOS: "darwin",
+		LookPath: func(name string) (string, error) { return "/opt/homebrew/bin/" + name, nil },
+		Base:     func() string { return "https://mac.example.ts.net" },
+		Run: func(_ context.Context, n string, a ...string) error {
+			ran = append(ran, append([]string{n}, a...))
+			if fail && strings.HasSuffix(n, "terminal-notifier") {
+				return errors.New("exit status 3")
+			}
+			return nil
+		}}
+	opt := func(args []string, name string) string {
+		for i := 1; i+1 < len(args); i++ {
+			if args[i] == name {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	for _, c := range []struct {
+		n           core.Notification
+		open, group string
+	}{
+		{core.Notification{Kind: core.NotifyRequest, Title: "t", Body: "b", Request: sampleRequest(), Session: sampleSession()}, "/r/r_abc", "pilothouse-r_abc"},
+		{core.Notification{Kind: core.NotifyWaiting, Title: "t", Body: "b", Session: sampleSession()}, "/s/s_abc", "pilothouse-s_abc"},
+		{core.Notification{Kind: core.NotifyWaiting, Title: "t", Body: "b", Session: sampleSession(), URL: "/t/t_1"}, "/t/t_1", "pilothouse-s_abc"},
+		{core.Notification{Kind: core.NotifyTest, Title: "t", Body: "b"}, "/", "pilothouse-test"},
+	} {
+		ran = nil
+		if err := d.Send(context.Background(), c.n); err != nil || len(ran) != 1 || ran[0][0] != "/opt/homebrew/bin/terminal-notifier" {
+			t.Fatalf("send: %v %q", err, ran)
+		}
+		if got := opt(ran[0], "-open"); got != `"https://mac.example.ts.net`+c.open+`"` {
+			t.Fatalf("-open = %s, want %s", got, c.open)
+		}
+		if got := opt(ran[0], "-group"); got != `"`+c.group+`"` {
+			t.Fatalf("-group = %s, want %s", got, c.group)
+		}
+	}
+
+	d.Base = func() string { return "" } // no web app: no link
+	ran = nil
+	if err := d.Send(context.Background(), core.Notification{Title: "t", Body: "b"}); err != nil || opt(ran[0], "-open") != "" {
+		t.Fatalf("no base: %v %q", err, ran)
+	}
+
+	fail = true
+	ran = nil
+	if err := d.Send(context.Background(), core.Notification{Title: "t", Body: "b"}); err != nil || len(ran) != 2 || ran[1][0] != "osascript" {
+		t.Fatalf("fallback: %v %q", err, ran)
+	}
+}
+
+// terminal-notifier reads options through NSUserDefaults, which parses a
+// bare value as a property list: every value goes as a quoted plist
+// string, and a leading backslash (terminal-notifier's own escape) is
+// doubled.
+func TestTerminalNotifierArgsQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"Claude Code · ERP · claude (master)": `"Claude Code · ERP · claude (master)"`,
+		"(a, b)":                              `"(a, b)"`,
+		"{a=b;}":                              `"{a=b;}"`,
+		"- [x] done":                          `"- [x] done"`,
+		`said "hi" \ ok`:                      `"said \"hi\" \\ ok"`,
+		`\[ZOMG]`:                             `"\\\\[ZOMG]"`,
+		"line\nbreak\tand tab":                `"line break and tab"`,
+	} {
+		if got := TerminalNotifierArgs(in, in, "g", "", Opener{})[1]; got != want {
+			t.Errorf("%q → %s, want %s", in, got, want)
+		}
+	}
+	args := TerminalNotifierArgs("t", "b", "pilothouse-s_1", "http://127.0.0.1:7517/s/s_1", Opener{})
+	if strings.Join(args, " ") != `-title "t" -message "b" -group "pilothouse-s_1" -open "http://127.0.0.1:7517/s/s_1"` {
+		t.Fatalf("args = %q", args)
+	}
+}
+
+// A click opens the page in the browser Pilothouse is used in: the one
+// notify.desktop_browser names, else the one seen on this computer (by
+// bundle id), else the default browser. The shell command terminal-notifier
+// runs quotes every word, and falls back to the default browser when the
+// app isn't installed.
+func TestTerminalNotifierArgsBrowser(t *testing.T) {
+	const link = "https://mac.example.ts.net/s/s_1"
+	args := TerminalNotifierArgs("t", "b", "g", link, Opener{App: "Microsoft Edge"})
+	if strings.Join(args, " ") != `-title "t" -message "b" -group "g" -execute "/usr/bin/open -a 'Microsoft Edge' '`+link+`' || /usr/bin/open '`+link+`'"` {
+		t.Fatalf("app = %q", args)
+	}
+	args = TerminalNotifierArgs("t", "b", "g", link, Opener{Bundle: "com.apple.Safari"})
+	if got := args[len(args)-1]; got != `"/usr/bin/open -b 'com.apple.Safari' '`+link+`' || /usr/bin/open '`+link+`'"` {
+		t.Fatalf("bundle = %s", got)
+	}
+	args = TerminalNotifierArgs("t", "b", "g", "https://x/s/1", Opener{App: `Bob's "Browser"; rm -rf ~`})
+	if got := args[len(args)-1]; !strings.HasPrefix(got, `"/usr/bin/open -a 'Bob'\\''s \"Browser\"; rm -rf ~' 'https://x/s/1'`) {
+		t.Fatalf("hostile browser = %s", got)
+	}
+	if args := TerminalNotifierArgs("t", "b", "g", "", Opener{App: "Safari"}); len(args) != 6 {
+		t.Fatalf("no link, no click action: %q", args)
+	}
+
+	var ran []string
+	d := &Desktop{GOOS: "darwin", Browser: "",
+		LookPath:    func(name string) (string, error) { return "/opt/homebrew/bin/" + name, nil },
+		Base:        func() string { return "https://mac.example.ts.net" },
+		AutoBrowser: func() string { return "org.mozilla.firefox" },
+		Run: func(_ context.Context, n string, a ...string) error {
+			ran = append([]string{n}, a...)
+			return nil
+		}}
+	n := core.Notification{Kind: core.NotifyWaiting, Title: "t", Body: "b", Session: sampleSession()}
+	if err := d.Send(context.Background(), n); err != nil || !strings.Contains(strings.Join(ran, " "), "-b 'org.mozilla.firefox'") {
+		t.Fatalf("auto: %v %q", err, ran)
+	}
+	d.Browser = "Safari" // notify.desktop_browser wins
+	if err := d.Send(context.Background(), n); err != nil || !strings.Contains(strings.Join(ran, " "), "-a 'Safari'") {
+		t.Fatalf("config: %v %q", err, ran)
+	}
+	d.Browser, d.AutoBrowser = "", func() string { return "" } // unknown: default browser
+	if err := d.Send(context.Background(), n); err != nil || !strings.Contains(strings.Join(ran, " "), "-open") {
+		t.Fatalf("default: %v %q", err, ran)
+	}
+
+	cfg := config.Default()
+	cfg.Notify.DesktopBrowser = "Microsoft Edge"
+	auto := &autoPusher{fakePusher: &fakePusher{}, browser: "com.brave.Browser"}
+	for _, ch := range Channels(cfg, auto, nil) {
+		if d, ok := ch.(*Desktop); ok && (d.Browser != "Microsoft Edge" || d.AutoBrowser == nil || d.AutoBrowser() != "com.brave.Browser") {
+			t.Fatalf("browser = %q", d.Browser)
+		}
+	}
+}
+
+// autoPusher is a Pusher that knows the browser used on this computer.
+type autoPusher struct {
+	*fakePusher
+	browser string
+}
+
+func (p *autoPusher) DesktopBrowser() string { return p.browser }
+
+// Channels gives the desktop channel the web app's URL for its links.
+func TestChannelsDesktopBase(t *testing.T) {
+	cfg := config.Default()
+	cfg.Notify.Desktop = true
+	for _, ch := range Channels(cfg, &fakePusher{public: "https://mac.example.ts.net"}, nil) {
+		if d, ok := ch.(*Desktop); ok {
+			if d.Base == nil || d.Base() != "https://mac.example.ts.net" {
+				t.Fatal("desktop has no web app URL")
+			}
+			return
+		}
+	}
+	t.Fatal("no desktop channel")
+}
+
 type fakePusher struct {
 	public string
 	pushed []core.Notification
@@ -224,11 +406,11 @@ func (p *fakePusher) Push(_ context.Context, n core.Notification) error {
 	p.pushed = append(p.pushed, n)
 	return nil
 }
-func (p *fakePusher) ActionURL(id string, b api.Behavior) string {
+func (p *fakePusher) DenyURL(id string) string {
 	if p.public == "" {
 		return ""
 	}
-	return p.public + "/api/actions/tok-" + id + "-" + string(b)
+	return p.public + "/api/actions/tok-" + id + "-deny"
 }
 func (p *fakePusher) BaseURL() string   { return p.public }
 func (p *fakePusher) PublicURL() string { return p.public }
@@ -277,9 +459,13 @@ func TestNtfy(t *testing.T) {
 	if h.Get("Priority") != "high" || h.Get("Tags") != "lock" || h.Get("Authorization") != "Bearer tk_abc" || h.Get("Click") != "https://mac.tail1.ts.net/r/r_abc" {
 		t.Errorf("headers = %v", h)
 	}
-	want := "http, Allow, https://mac.tail1.ts.net/api/actions/tok-r_abc-allow, method=POST, clear=true; " +
-		"http, Deny, https://mac.tail1.ts.net/api/actions/tok-r_abc-deny, method=POST, clear=true; " +
-		"view, Open, https://mac.tail1.ts.net/r/r_abc"
+	// Allowing is signed in the app, so the notification links there; only
+	// Deny is a one-tap action.
+	want := "view, Open, https://mac.tail1.ts.net/r/r_abc; " +
+		"http, Deny, https://mac.tail1.ts.net/api/actions/tok-r_abc-deny, method=POST, clear=true"
+	if strings.Contains(h.Get("Actions"), "Allow") {
+		t.Errorf("ntfy offers a one-tap Allow: %q", h.Get("Actions"))
+	}
 	if h.Get("Actions") != want {
 		t.Errorf("Actions = %q", h.Get("Actions"))
 	}
@@ -349,4 +535,111 @@ func TestChannelsFromConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.Close()
+}
+
+func waitingFor(id, msg string) core.Notification {
+	return core.Notification{Kind: core.NotifyWaiting, Session: &api.Session{ID: id}, Body: msg, Remote: true}
+}
+
+func drain(w *worker) []core.Notification {
+	w.close()
+	var out []core.Notification
+	for {
+		n, ok := w.pop()
+		if !ok {
+			return out
+		}
+		out = append(out, n)
+	}
+}
+
+// TestRequestsNeverDroppedBehindWaiting is the QA M7 regression: a queue
+// full of "finished its turn" notifications must not drop a permission
+// request; requests are delivered first.
+func TestRequestsNeverDroppedBehindWaiting(t *testing.T) {
+	w := &worker{wake: make(chan struct{}, 1)}
+	for i := 0; i < queueSize*2; i++ {
+		w.push(waitingFor(fmt.Sprintf("s_%d", i), "done"))
+	}
+	for i := 0; i < 5; i++ {
+		if d := w.push(core.Notification{Kind: core.NotifyRequest, Request: &api.Request{ID: fmt.Sprintf("r_%d", i)}}); d != nil && d.Kind == core.NotifyRequest {
+			t.Fatalf("request dropped: %+v", d)
+		}
+	}
+	got := drain(w)
+	for i := 0; i < 5; i++ {
+		if got[i].Kind != core.NotifyRequest || got[i].Request.ID != fmt.Sprintf("r_%d", i) {
+			t.Fatalf("delivery %d = %s, want request r_%d first, in order", i, got[i].Kind, i)
+		}
+	}
+	if len(got) > queueSize {
+		t.Fatalf("delivered %d, lanes must stay bounded", len(got))
+	}
+}
+
+func TestWaitingCoalescedPerSession(t *testing.T) {
+	w := &worker{wake: make(chan struct{}, 1)}
+	for i := 0; i < 10; i++ {
+		w.push(waitingFor("s_a", fmt.Sprintf("turn %d", i)))
+	}
+	w.push(waitingFor("s_b", "other"))
+	got := drain(w)
+	if len(got) != 2 || got[0].Session.ID != "s_a" || got[0].Body != "turn 9" || got[1].Session.ID != "s_b" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestNtfyRetries(t *testing.T) {
+	isolate(t)
+	var hits atomic.Int32
+	var failFirst atomic.Int32
+	failFirst.Store(2)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) <= failFirst.Load() {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(ts.Close)
+	n := Render(core.Notification{Kind: core.NotifyRequest, Request: sampleRequest(), Remote: true})
+	c := &Ntfy{Server: ts.URL, Topic: "t", Client: ts.Client(), Backoff: 5 * time.Millisecond}
+	if err := c.Send(context.Background(), n); err != nil || hits.Load() != 3 {
+		t.Fatalf("429 twice then ok: err=%v hits=%d", err, hits.Load())
+	}
+
+	// Always 503: bounded attempts, then the error.
+	hits.Store(0)
+	failFirst.Store(1 << 20)
+	if err := c.Send(context.Background(), n); err == nil || hits.Load() != ntfyRetries+1 {
+		t.Fatalf("503 forever: err=%v hits=%d", err, hits.Load())
+	}
+
+	// 4xx other than 429: no retry.
+	bad, got := capture(t, 403)
+	if err := (&Ntfy{Server: bad.URL, Topic: "t", Client: bad.Client(), Backoff: time.Millisecond}).Send(context.Background(), n); err == nil || len(got()) != 1 {
+		t.Fatalf("403: err=%v attempts=%d", err, len(got()))
+	}
+}
+
+// A closed request's banner goes away: a click could only find it gone.
+func TestDesktopWithdrawRemovesTheBanner(t *testing.T) {
+	var got []string
+	d := &Desktop{GOOS: "darwin", LookPath: func(n string) (string, error) { return "/bin/" + n, nil },
+		Run: func(_ context.Context, name string, args ...string) error {
+			got = append([]string{name}, args...)
+			return nil
+		}}
+	if err := d.Withdraw(context.Background(), api.Request{ID: "r_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := strings.Join(got, " "); s != `/bin/terminal-notifier -remove "pilothouse-r_1"` {
+		t.Fatalf("ran %s", s)
+	}
+	got = nil
+	lin := &Desktop{GOOS: "linux", LookPath: d.LookPath, Run: d.Run}
+	if err := lin.Withdraw(context.Background(), api.Request{ID: "r_1"}); err != nil || got != nil {
+		t.Fatalf("linux ran %v: %v", got, err)
+	}
 }

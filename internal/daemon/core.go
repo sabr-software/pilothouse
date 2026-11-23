@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
-	"strings"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/core"
-	"github.com/xasdta/pilothouse/internal/state"
-	"github.com/xasdta/pilothouse/internal/store"
-	"github.com/xasdta/pilothouse/internal/version"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/state"
+	"github.com/sabr-software/pilothouse/internal/store"
+	"github.com/sabr-software/pilothouse/internal/version"
 )
 
 // Snapshot window sizes (BUILD-SPEC §4).
@@ -141,15 +140,39 @@ func (d *Daemon) Decide(ctx context.Context, dec api.Decision) (api.Request, err
 	var out api.Request
 	err = d.db.Write(ctx, func(tx *store.Tx) error {
 		dec.At = tx.Now()
+		// What a valid answer is depends on what the request asks
+		// (questions.go). A closed request reports already-closed below,
+		// whatever the answer: the first one won.
+		cur, err := tx.Request(ctx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Status == api.RequestOpen || cur.Status == api.RequestSteppedAside {
+			if err := validateDecision(cur, &dec); err != nil {
+				return err
+			}
+		}
 		req, err := tx.CloseRequest(ctx, id, api.RequestDecided, &dec, tx.Now())
 		if err != nil {
 			return err
 		}
+		// Answered: the agent carries on, and nothing waits on the person,
+		// whatever the agent's own notification said a moment ago.
+		if err := tx.AddEvidence(ctx, req.SessionID, api.StateEvidence{At: tx.Now(), Layer: api.LayerHook,
+			State: api.StateWorking, Detail: "Carrying on after your answer"}); err != nil {
+			return err
+		}
 		if dec.Behavior == api.BehaviorAllow && dec.Scope == api.ScopeSession {
-			g := api.Grant{ID: newID("g_"), SessionID: req.SessionID, Tool: req.Tool,
-				Prefix: grantPrefix(req), DecisionBy: dec.By, CreatedAt: tx.Now()}
-			if err := tx.InsertGrant(ctx, g); err != nil {
-				return err
+			var root string
+			if s, err := tx.Session(ctx, req.SessionID); err == nil {
+				root = firstNonEmpty(s.RepoRoot, s.Cwd)
+			}
+			for _, key := range grantKeys(req, root) {
+				g := api.Grant{ID: newID("g_"), SessionID: req.SessionID, Tool: req.Tool,
+					Prefix: key, DecisionBy: dec.By, CreatedAt: tx.Now()}
+				if err := tx.InsertGrant(ctx, g); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := tx.Emit(ctx, api.EventRequestClosed, req.SessionID, req.ID, req); err != nil {
@@ -230,14 +253,18 @@ func (d *Daemon) stateInput(ctx context.Context, r store.Reader, s api.Session, 
 	if s.ExitCode != nil {
 		in.ExitDetail = "Exited with code " + strconv.Itoa(*s.ExitCode)
 	}
-	pending, err := r.Requests(ctx, store.RequestFilter{SessionID: s.ID, Statuses: store.PendingStatuses,
-		Checkpoint: api.CheckpointPermission, Limit: 1})
+	pending, err := r.Requests(ctx, store.RequestFilter{SessionID: s.ID, Statuses: store.PendingStatuses, Limit: 1})
 	if err != nil {
 		return state.Input{}, nil, err
 	}
 	if len(pending) > 0 {
 		in.PendingPermission = true
-		in.PermissionDetail = "Waiting for permission: " + pending[0].Summary
+		if p := pending[0]; asksRequest(p) {
+			// "Asks: Which database?" / "Plan ready: …" already say it.
+			in.PendingKind, in.PermissionDetail = api.BlockQuestion, p.Summary
+		} else {
+			in.PermissionDetail = "Waiting for permission: " + p.Summary
+		}
 	}
 	return in, evs, nil
 }
@@ -255,6 +282,7 @@ func (d *Daemon) saveSession(ctx context.Context, tx *store.Tx, before *api.Sess
 		s.Unseen = true
 	}
 	s.State, s.BlockKind, s.StateLayer, s.StateDetail = res.State, res.Kind, res.Layer, res.Detail
+	s.Caps = d.capsFor(ctx, tx.Reader, s)
 	if before != nil && sameSession(*before, s) {
 		return s, nil
 	}
@@ -268,6 +296,11 @@ func (d *Daemon) saveSession(ctx context.Context, tx *store.Tx, before *api.Sess
 		typ = api.EventSessionStarted
 	case s.State == api.StateExited && before.State != api.StateExited:
 		typ = api.EventSessionExited
+		// "Allow for this session" ends here: a conversation resumed
+		// later asks again.
+		if err := tx.DeleteGrants(ctx, s.ID); err != nil {
+			return s, err
+		}
 	}
 	_, err = tx.Emit(ctx, typ, s.ID, "", s)
 	return s, err
@@ -315,19 +348,19 @@ func (d *Daemon) closeRequest(ctx context.Context, id string, from []api.Request
 	return out, nil
 }
 
-// closeInTx closes a request inside a caller's transaction (the caller
-// saves the session afterwards). Used for stepped-aside requests, which
-// have no waiter.
-func closeInTx(ctx context.Context, tx *store.Tx, id string, to api.RequestStatus) error {
+// closeInTx closes a pending request inside a caller's transaction (the
+// caller saves the session afterwards and resolves any waiter once the
+// transaction commits). ok is false when it was already closed.
+func closeInTx(ctx context.Context, tx *store.Tx, id string, to api.RequestStatus) (api.Request, bool, error) {
 	req, err := tx.CloseRequest(ctx, id, to, nil, tx.Now())
 	if errors.Is(err, store.ErrAlreadyClosed) {
-		return nil
+		return api.Request{}, false, nil
 	}
 	if err != nil {
-		return err
+		return api.Request{}, false, err
 	}
 	_, err = tx.Emit(ctx, api.EventRequestClosed, req.SessionID, req.ID, req)
-	return err
+	return req, err == nil, err
 }
 
 // releaseHeld hands every held request back to its agent's own dialog
@@ -336,7 +369,9 @@ func closeInTx(ctx context.Context, tx *store.Tx, id string, to api.RequestStatu
 func (d *Daemon) releaseHeld(ctx context.Context, reason string) {
 	for _, id := range d.waiters.ids() {
 		_, err := d.closeRequest(ctx, id, []api.RequestStatus{api.RequestOpen}, api.RequestSteppedAside)
-		if err != nil && !errors.Is(err, store.ErrAlreadyClosed) {
+		// Not found: a hook registered and has not stored its request yet;
+		// holdPermission checks again once it has.
+		if err != nil && !errors.Is(err, store.ErrAlreadyClosed) && !errors.Is(err, store.ErrNotFound) {
 			d.log.Warn("release held request", "request", id, "err", err)
 			continue
 		}
@@ -360,54 +395,4 @@ func (d *Daemon) recoverRequests(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-// grantPrefix is what an "allow for this session" covers (BUILD-SPEC §5):
-// for shell tools the first two words of the command when the second is a
-// subcommand ("git push"), else the first word; other tools: the whole tool.
-func grantPrefix(req api.Request) string {
-	if req.ToolKind != api.ToolShell {
-		return ""
-	}
-	words := strings.Fields(req.Command)
-	switch {
-	case len(words) == 0:
-		return ""
-	case len(words) >= 2 && !isFlagOrPath(words[1]):
-		return words[0] + " " + words[1]
-	default:
-		return words[0]
-	}
-}
-
-func isFlagOrPath(w string) bool {
-	return strings.HasPrefix(w, "-") || strings.ContainsAny(w, "/.~=$") || strings.HasPrefix(w, "\"") || strings.HasPrefix(w, "'")
-}
-
-// shellControl are characters that chain or redirect commands. A grant for
-// "git push" must not also allow "git push; rm -rf ~", so commands
-// containing any of these never match a grant and go back to a person.
-const shellControl = ";&|`$<>()\n\\"
-
-// matchGrant returns the first grant covering a tool call.
-func matchGrant(grants []api.Grant, tool string, kind api.ToolKind, command string) (api.Grant, bool) {
-	for _, g := range grants {
-		if g.Tool != tool {
-			continue
-		}
-		if g.Prefix == "" {
-			if kind != api.ToolShell {
-				return g, true
-			}
-			continue // a shell grant always has a prefix; an empty one is malformed
-		}
-		if strings.ContainsAny(command, shellControl) {
-			continue
-		}
-		words, prefix := strings.Fields(command), strings.Fields(g.Prefix)
-		if len(words) >= len(prefix) && reflect.DeepEqual(words[:len(prefix)], prefix) {
-			return g, true
-		}
-	}
-	return api.Grant{}, false
 }

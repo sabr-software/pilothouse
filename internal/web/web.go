@@ -39,10 +39,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/core"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 // Deps are the web server's collaborators.
@@ -64,6 +64,9 @@ type Deps struct {
 	PushClient *http.Client
 	// KeysDir overrides where vapid.json lives. Default: paths.Keys().
 	KeysDir string
+	// PingEvery is the keep-alive interval on /api/events (tests shorten
+	// it). Default: 15 s. The app reconnects after 45 s of silence.
+	PingEvery time.Duration
 }
 
 // Server is the web app + device API.
@@ -76,16 +79,31 @@ type Server struct {
 	static  *staticFiles
 
 	pairLimit *limiter
+	terminals terminalTokens // terminal.go
 
 	mu       sync.Mutex
 	streams  map[string]map[*int]context.CancelFunc // device id → live SSE streams
 	lastSeen map[string]time.Time
 	pruned   time.Time
 
+	challenges map[string]passkeyChallenge // passkey.go; guarded by mu
+
 	pubMu      sync.Mutex
 	pubURL     string
 	pubMtime   time.Time
 	pubChecked time.Time
+
+	pushMu sync.Mutex
+	pushed map[string]pushedRequest // request id → devices its push reached (push.go)
+
+	desk deskBrowser // the browser used on this computer (browser.go)
+
+	links  *linkHub       // machines linked to this one (link.go)
+	linked *http.ServeMux // routes a hub may call (linked.go)
+
+	webDown  string // web.addr this daemon couldn't listen on; guarded by mu
+	notifyMu sync.Mutex
+	notify   core.Notifier // delivers what linked machines forward
 }
 
 // New migrates web_* tables and loads/creates VAPID keys.
@@ -104,6 +122,9 @@ func New(d Deps) (*Server, error) {
 	}
 	if d.PushClient == nil {
 		d.PushClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	if d.PingEvery <= 0 {
+		d.PingEvery = 15 * time.Second
 	}
 	if d.KeysDir == "" {
 		d.KeysDir = paths.Keys()
@@ -134,6 +155,8 @@ func New(d Deps) (*Server, error) {
 		s.pubMtime = fi.ModTime()
 	}
 	s.pubChecked = s.now()
+	s.links = newLinkHub(s)
+	s.linked = s.linkedRoutes()
 	s.handler = s.routes()
 	return s, nil
 }
@@ -172,6 +195,9 @@ func (s *Server) PublicURL() string {
 	}
 	return s.pubURL
 }
+
+// LocalURL is the web app's address on this computer.
+func (s *Server) LocalURL() string { return s.localURL() }
 
 func (s *Server) localURL() string {
 	addr := s.d.Config.Web.Addr
@@ -262,7 +288,7 @@ func (s *Server) secure(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
-		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), interest-cohort=()")
+		h.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), interest-cohort=()")
 		o, ok := s.checkHost(r)
 		if !ok {
 			writeErr(w, http.StatusMisdirectedRequest, "bad_host", "unknown host "+r.Host+" (allowed: localhost or web.public_url)")
@@ -306,6 +332,10 @@ func (s *Server) routes() http.Handler {
 
 	// Unauthenticated API.
 	mux.HandleFunc("POST /api/pair", csrf(s.handlePair))
+	// Linked machines (link.go, linked.go): token-authenticated, no cookie.
+	mux.HandleFunc("/api/link/m/", s.handleLinked)
+	mux.HandleFunc("POST /api/link/hub/join", s.handleLinkJoin)
+	mux.HandleFunc("POST /api/link/hub/{op}", s.handleLinkHub)
 	mux.HandleFunc("POST /api/actions/{token}", s.handleAction)
 
 	// Device API.
@@ -314,11 +344,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/vapid", a(s.handleVAPID))
 	mux.HandleFunc("GET /api/snapshot", a(s.handleSnapshot))
 	mux.HandleFunc("GET /api/events", a(s.handleEvents))
-	mux.HandleFunc("GET /api/sessions/{id}", a(s.handleSession))
-	mux.HandleFunc("GET /api/sessions/{id}/events", a(s.handleSessionEvents))
-	mux.HandleFunc("POST /api/sessions/{id}/seen", a(csrf(s.handleSeen)))
-	mux.HandleFunc("GET /api/requests/{id}", a(s.handleRequest))
-	mux.HandleFunc("POST /api/requests/{id}/decide", a(csrf(s.handleDecide)))
+	// Calls about one session or request go to the machine that has it.
+	f := s.fwd
+	mux.HandleFunc("GET /api/sessions/{id}", a(f(s.handleSession)))
+	mux.HandleFunc("GET /api/sessions/{id}/events", a(f(s.handleSessionEvents)))
+	mux.HandleFunc("POST /api/sessions/{id}/seen", a(csrf(f(s.handleSeen))))
+	mux.HandleFunc("GET /api/requests/{id}", a(f(s.handleRequest)))
+	mux.HandleFunc("POST /api/requests/{id}/decide", a(csrf(f(s.handleDecide))))
 	mux.HandleFunc("GET /api/presence", a(s.handlePresence))
 	mux.HandleFunc("PUT /api/presence", a(csrf(s.handleSetPresence)))
 	mux.HandleFunc("POST /api/push/subscribe", a(csrf(s.handleSubscribe)))
@@ -326,6 +358,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/push/test", a(csrf(s.handlePushTest)))
 	mux.HandleFunc("PATCH /api/device", a(csrf(s.handleRename)))
 	mux.HandleFunc("POST /api/logout", a(csrf(s.handleLogout)))
+	mux.HandleFunc("POST /api/passkeys/challenge", a(csrf(s.handlePasskeyChallenge)))
+	mux.HandleFunc("POST /api/passkeys", a(csrf(s.handlePasskeyAdd)))
+	mux.HandleFunc("POST /api/device/restore", a(csrf(s.handleRestore)))
+	mux.HandleFunc("POST /api/device/check", a(csrf(s.handleCheck)))
+	s.routesV02(mux, a)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not_found", "no such endpoint")
 	})
@@ -352,6 +389,10 @@ func (s *Server) writeCoreErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "already_decided", "already answered")
 	case errors.Is(err, core.ErrForbidden):
 		writeErr(w, http.StatusForbidden, "forbidden", "forbidden")
+	case errors.Is(err, core.ErrUnsupported):
+		writeUnsupported(w, strings.TrimPrefix(err.Error(), core.ErrUnsupported.Error()+": "))
+	case errors.Is(err, core.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "invalid", strings.TrimPrefix(err.Error(), core.ErrInvalid.Error()+": "))
 	default:
 		s.log.Error("core call failed", "err", err)
 		writeErr(w, http.StatusInternalServerError, "internal", "internal error")

@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 // testEnv points every Pilothouse path at temp dirs (Invariant 1) and kills
@@ -105,6 +105,10 @@ type fakeDaemon struct {
 	reqs []recorded
 	// fail makes every request return 503 (daemon "busy"), to exercise retry.
 	fail bool
+	// pid is what /v1/health reports; health checks are counted, not
+	// recorded in reqs.
+	pid    int
+	health int
 }
 
 type recorded struct {
@@ -117,7 +121,7 @@ func startFakeDaemon(t *testing.T) *fakeDaemon {
 	if err := paths.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	fd := &fakeDaemon{}
+	fd := &fakeDaemon{pid: 1000}
 	ln, err := net.Listen("unix", paths.Socket())
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +135,15 @@ func startFakeDaemon(t *testing.T) *fakeDaemon {
 
 func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	if r.URL.Path == "/v1/health" {
+		fd.mu.Lock()
+		fd.health++
+		pid := fd.pid
+		fd.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.Health{Version: "test", Protocol: 1, PID: pid})
+		return
+	}
 	fd.mu.Lock()
 	fd.reqs = append(fd.reqs, recorded{r.Method, r.URL.Path, body})
 	fail := fd.fail
@@ -151,6 +164,18 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_ = json.NewEncoder(w).Encode(api.Error{Error: "not found", Code: "not_found"})
 	}
+}
+
+func (fd *fakeDaemon) setPID(pid int) {
+	fd.mu.Lock()
+	fd.pid = pid
+	fd.mu.Unlock()
+}
+
+func (fd *fakeDaemon) healthChecks() int {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	return fd.health
 }
 
 func (fd *fakeDaemon) requests() []recorded {
@@ -184,11 +209,29 @@ type session struct {
 
 func attachSession(t *testing.T, sock string, replay bool) *session {
 	t.Helper()
+	return dialSession(t, sock, Hello{Mode: ModeAttach, Replay: replay, Cols: 100, Rows: 30})
+}
+
+// watchSession connects a read-only watcher through DialCap, as the
+// daemon does.
+func watchSession(t *testing.T, sock string, replay bool) *session {
+	t.Helper()
+	return dialSession(t, sock, Hello{Mode: ModeWatch, Replay: replay})
+}
+
+func dialSession(t *testing.T, sock string, h Hello) *session {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, sock, Hello{Mode: ModeAttach, Replay: replay, Cols: 100, Rows: 30})
+	var c *Conn
+	var err error
+	if h.Mode == ModeWatch || h.Mode == ModeInput {
+		c, err = DialCap(ctx, sock, h)
+	} else {
+		c, err = Dial(ctx, sock, h)
+	}
 	if err != nil {
-		t.Fatalf("attach: %v", err)
+		t.Fatalf("%s: %v", h.Mode, err)
 	}
 	s := &session{t: t, c: c, done: make(chan struct{})}
 	go func() {
@@ -222,6 +265,19 @@ func (s *session) output() string {
 func (s *session) waitOutput(substr string) {
 	s.t.Helper()
 	waitFor(s.t, 10*time.Second, "output "+strings.TrimSpace(substr), func() bool { return strings.Contains(s.output(), substr) })
+}
+
+// framesOf returns the control frames of type ft received so far.
+func (s *session) framesOf(ft FrameType) []Frame {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Frame
+	for _, f := range s.frames {
+		if f.Type == ft {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // waitFrame waits for a control frame of type ft and returns it.

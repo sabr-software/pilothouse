@@ -17,9 +17,9 @@ builds:
     flags: [-trimpath]
     ldflags:
       - -s -w
-      - -X github.com/xasdta/pilothouse/internal/version.Version={{.Version}}
-      - -X github.com/xasdta/pilothouse/internal/version.Commit={{.ShortCommit}}
-      - -X github.com/xasdta/pilothouse/internal/version.Date={{.Date}}
+      - -X github.com/sabr-software/pilothouse/internal/version.Version={{.Version}}
+      - -X github.com/sabr-software/pilothouse/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/sabr-software/pilothouse/internal/version.Date={{.Date}}
 
 archives:
   - id: default
@@ -38,13 +38,18 @@ changelog:
 brews:
   - name: pilothouse
     repository:
-      owner: xasdta
+      owner: sabr-software
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Formula
     homepage: https://pilothouse.dev
     description: One inbox for every coding agent — rules before every tool call, approvals from your phone
     license: Apache-2.0
+    # So a click on a desktop notification opens the request or session;
+    # a click on osascript's only opens Script Editor.
+    dependencies:
+      - name: terminal-notifier
+        os: mac
     install: |
       bin.install "pilothouse"
     test: |
@@ -52,7 +57,7 @@ brews:
 
 release:
   github:
-    owner: xasdta
+    owner: sabr-software
     name: pilothouse
   footer: |
-    Install: `curl -fsSL https://pilothouse.dev/install.sh | sh` or `brew install xasdta/tap/pilothouse`, then run `pilothouse setup`.
+    Install: `curl -fsSL https://pilothouse.dev/install.sh | sh` or `brew install sabr-software/tap/pilothouse`, then run `pilothouse setup`.

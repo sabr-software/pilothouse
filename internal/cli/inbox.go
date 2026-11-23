@@ -24,17 +24,23 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/adapters/all"
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/paths"
-	"github.com/xasdta/pilothouse/internal/presence"
-	"github.com/xasdta/pilothouse/internal/service"
-	"github.com/xasdta/pilothouse/internal/tui"
-	"github.com/xasdta/pilothouse/internal/version"
-	"github.com/xasdta/pilothouse/internal/wrap"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/adapters/all"
+	"github.com/sabr-software/pilothouse/internal/adapters/codex"
+	"github.com/sabr-software/pilothouse/internal/adapters/hookkit"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/desktop"
+	"github.com/sabr-software/pilothouse/internal/notify"
+	"github.com/sabr-software/pilothouse/internal/notify/telegram"
+	"github.com/sabr-software/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/presence"
+	"github.com/sabr-software/pilothouse/internal/service"
+	"github.com/sabr-software/pilothouse/internal/termsafe"
+	"github.com/sabr-software/pilothouse/internal/tui"
+	"github.com/sabr-software/pilothouse/internal/version"
+	"github.com/sabr-software/pilothouse/internal/wrap"
 )
 
 // serviceManager is what the CLI needs from internal/service; tests swap
@@ -73,6 +79,7 @@ var (
 	inboxNow           = time.Now
 	inboxHolders       = wrap.ListHolders
 	inboxHealthWait    = 10 * time.Second
+	inboxShellNoise    = shellNoise
 )
 
 // inboxClient is the daemon client for CLI commands; decisions made
@@ -100,17 +107,85 @@ func inboxErr(err error, ref string) error {
 	return err
 }
 
-// resolvedExe is the absolute, symlink-free path of this binary: hooks
-// and the service must call a path that stays valid.
+// resolvedExe is the absolute path of this binary that hooks and the
+// login service should call. It must survive upgrades: Homebrew runs
+// /opt/homebrew/bin/pilothouse, a symlink into the versioned
+// …/Cellar/pilothouse/<version>/bin/pilothouse that `brew upgrade` deletes.
+// So: the `pilothouse` found on PATH when it is this same file; else, for
+// a Homebrew Cellar binary, <brew prefix>/bin/pilothouse when it exists;
+// else the symlink-free path of this binary.
 func resolvedExe() (string, error) {
 	exe, err := inboxExecutable()
 	if err != nil {
 		return "", fmt.Errorf("can't find the pilothouse binary: %w", err)
 	}
+	real := exe
 	if r, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = r
+		real = r
 	}
-	return filepath.Abs(exe)
+	if real, err = filepath.Abs(real); err != nil {
+		return "", err
+	}
+	if p, err := inboxLookPath("pilothouse"); err == nil {
+		if p, err = filepath.Abs(p); err == nil && sameFile(p, real) {
+			return p, nil
+		}
+	}
+	if prefix, ok := brewPrefix(real); ok {
+		stable := filepath.Join(prefix, "bin", "pilothouse")
+		if sameFile(stable, real) || fileExists(stable) {
+			return stable, nil
+		}
+	}
+	return real, nil
+}
+
+// brewPrefix returns the Homebrew prefix of a versioned Cellar path
+// (<prefix>/Cellar/pilothouse/<version>/…).
+func brewPrefix(path string) (string, bool) {
+	const marker = "/Cellar/pilothouse/"
+	i := strings.Index(path, marker)
+	if i <= 0 || !strings.Contains(path[i+len(marker):], "/") {
+		return "", false
+	}
+	return path[:i], true
+}
+
+// versionedBrewPath reports whether path points into a versioned Homebrew
+// Cellar directory, which the next `brew upgrade` removes.
+func versionedBrewPath(path string) bool {
+	_, ok := brewPrefix(path)
+	return ok
+}
+
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
+}
+
+// samePath reports whether a and b name the same binary once symlinks are
+// resolved on both sides: setup records the stable, unresolved path (e.g.
+// Homebrew's /opt/homebrew/bin/pilothouse, a symlink into the Cellar).
+func samePath(a, b string) bool {
+	resolve := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		return p
+	}
+	return a == b || resolve(a) == resolve(b) || sameFile(a, b)
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 // unstableExe reports why exe is a bad path to wire into hooks, if it is.
@@ -120,6 +195,8 @@ func unstableExe(exe string) string {
 		tmp = r
 	}
 	switch {
+	case versionedBrewPath(exe):
+		return "this binary lives in a versioned Homebrew directory (" + exe + ") that `brew upgrade` removes; run setup with " + filepath.Join(strings.SplitN(exe, "/Cellar/", 2)[0], "bin", "pilothouse")
 	case strings.Contains(exe, string(filepath.Separator)+"go-build"):
 		return "this binary was built by `go run` and will disappear; install it (`go install`, Homebrew or a release) and run setup again"
 	case strings.HasPrefix(exe, tmp+string(filepath.Separator)) || strings.HasPrefix(exe, "/tmp/") || strings.HasPrefix(exe, "/private/tmp/"):
@@ -252,12 +329,14 @@ func newLsCmd() *cobra.Command {
 }
 
 func inboxJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
+	enc := json.NewEncoder(jsonOut(w))
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
 
 func printLs(w io.Writer, out lsOutput, allSessions []api.Session, live map[string]bool) {
+	forPrint(&out)
+	forPrint(&allSessions)
 	now := inboxNow()
 	byID := map[string]api.Session{}
 	for _, s := range allSessions {
@@ -270,6 +349,9 @@ func printLs(w io.Writer, out lsOutput, allSessions []api.Session, live map[stri
 		for _, r := range out.Requests {
 			s := byID[r.SessionID]
 			answer := "pilothouse approve|deny " + inboxShortRef(r.ID)
+			if h, ok := askHint(r); ok {
+				answer = h
+			}
 			if r.Status == api.RequestSteppedAside {
 				answer = "in its terminal"
 				if live[s.ID] {
@@ -336,18 +418,22 @@ func inboxWhere(s api.Session, cwd string) string {
 	if title == "" || title == "." {
 		title = "?"
 	}
+	title = oneLineText(title)
 	if s.Branch != "" {
-		return title + " · " + s.Branch
+		return title + " · " + oneLineText(s.Branch)
 	}
 	return title
 }
 
 func inboxRequestWhat(r api.Request) string {
+	if s, ok := askWhat(r); ok {
+		return s
+	}
 	switch {
 	case r.Command != "":
 		return "$ " + oneLineText(r.Command)
 	case len(r.Paths) > 0:
-		s := r.Tool + " " + tui.ShortPath(r.Paths[0])
+		s := oneLineText(r.Tool) + " " + tui.ShortPath(r.Paths[0])
 		if len(r.Paths) > 1 {
 			s += fmt.Sprintf(" +%d", len(r.Paths)-1)
 		}
@@ -355,11 +441,13 @@ func inboxRequestWhat(r api.Request) string {
 	case r.Summary != "":
 		return oneLineText(r.Summary)
 	}
-	return r.Tool
+	return oneLineText(r.Tool)
 }
 
+// oneLineText is text that isn't ours as one printable line: white space
+// collapsed, control characters shown (␛) instead of sent to the terminal.
 func oneLineText(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return termsafe.Line(s)
 }
 
 func inboxClip(s string, n int) string {
@@ -447,22 +535,13 @@ func runInboxDecide(cmd *cobra.Command, ref string, body api.DecideBody) error {
 	if err != nil {
 		return err
 	}
-	switch req.Status {
-	case api.RequestOpen:
-	case api.RequestSteppedAside:
-		// The daemon handed this one to the agent's own dialog (the person
-		// was at the desk); an answer here would not reach that dialog.
-		hint := "answer it in the terminal where the agent runs"
-		if s, err := c.Session(ctx, req.SessionID); err == nil && s.Mode == api.ModeWrapped {
-			hint = "attach with `pilothouse attach " + inboxShortRef(s.ID) + "` and answer it there"
-		}
-		return fmt.Errorf("%s is showing in the agent's own permission dialog — %s", req.ID, hint)
-	default:
-		by := ""
-		if req.Decision != nil {
-			by = " by " + req.Decision.By
-		}
-		return fmt.Errorf("%s was already closed (%s%s) — the first answer wins", req.ID, strings.ReplaceAll(string(req.Status), "_", " "), by)
+	// A stepped-aside request is in the agent's own dialog (the person was
+	// at the desk); an answer here would not reach it (answer.go).
+	if err := requireOpen(ctx, c, req); err != nil {
+		return err
+	}
+	if err := askDecideCheck(req, body); err != nil {
+		return err
 	}
 	out, err := c.Decide(ctx, req.ID, body)
 	if err != nil {
@@ -472,8 +551,10 @@ func runInboxDecide(cmd *cobra.Command, ref string, body api.DecideBody) error {
 		out = req
 	}
 	w := cmd.OutOrStdout()
+	forPrint(&req) // answered: from here on it is only shown
 	what := inboxRequestWhat(req)
 	switch {
+	case askDecidedLine(w, req, body):
 	case body.Behavior == api.BehaviorDeny:
 		fmt.Fprintf(w, "✗ Denied %s: %s\n", req.ID, what)
 		if body.Message != "" {
@@ -543,7 +624,7 @@ func newLogCmd() *cobra.Command {
 					if err != nil {
 						return err
 					}
-					_, err = fmt.Fprintln(w, string(b))
+					_, err = fmt.Fprintln(w, string(termsafe.JSON(b)))
 					return err
 				}
 				_, err := fmt.Fprintln(w, FormatEventLine(ev))
@@ -605,7 +686,8 @@ func FormatEventLine(ev api.Event) string {
 	if sid == "" {
 		sid = "-"
 	}
-	return fmt.Sprintf("%s  %-8s  %s", ts, sid, describeEvent(ev))
+	// One line per event, whatever the event carries.
+	return fmt.Sprintf("%s  %-8s  %s", ts, oneLineText(sid), oneLineText(describeEvent(ev)))
 }
 
 func describeEvent(ev api.Event) string {
@@ -744,6 +826,7 @@ func newExplainCmd() *cobra.Command {
 }
 
 func printExplain(w io.Writer, ex api.Explain) {
+	forPrint(&ex)
 	s := ex.Session
 	now := inboxNow()
 	fmt.Fprintf(w, "%s  %s · %s (%s)\n\n", s.ID, s.Agent, inboxWhere(s, ""), s.Mode)
@@ -800,6 +883,7 @@ func newPresenceCmds() []*cobra.Command {
 				if err != nil {
 					return inboxErr(err, "")
 				}
+				forPrint(&p)
 				fmt.Fprintln(cmd.OutOrStdout(), presenceSentence(p))
 				return nil
 			},
@@ -886,7 +970,7 @@ func newServiceCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("the service is installed but the daemon didn't answer: %w — check %s", err, service.LogFile())
 			}
-			fmt.Fprintf(w, "✓ daemon running (pid %d, %s)\n", h.PID, h.Version)
+			fmt.Fprintf(w, "✓ daemon running (pid %d, %s)\n", h.PID, oneLineText(h.Version))
 			return nil
 		},
 	}
@@ -1013,6 +1097,7 @@ func newNotifyCmd() *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE:  func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
+	cmd.AddCommand(newNotifyTelegramCmd(), newNotifyNtfyCmd()) // notify_telegram.go
 	cmd.AddCommand(&cobra.Command{
 		Use:   "test",
 		Short: "Send a test notification to every configured channel",
@@ -1021,7 +1106,12 @@ func newNotifyCmd() *cobra.Command {
 			if err := inboxClient().NotifyTest(cmd.Context()); err != nil {
 				return inboxErr(err, "")
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "✓ Test notification sent to: "+strings.Join(notifyChannels(), ", "))
+			ch := notifyChannels(cmd.Context())
+			if len(ch) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "! "+noChannelsHint)
+				return nil
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "✓ Test notification sent to: "+strings.Join(ch, ", "))
 			return nil
 		},
 	})
@@ -1029,24 +1119,64 @@ func newNotifyCmd() *cobra.Command {
 }
 
 // notifyChannels lists the configured channels for humans.
-func notifyChannels() []string {
+// desktopLookPath finds the desktop notifier; tests replace it so results
+// don't depend on whether the machine has notify-send.
+var desktopLookPath = exec.LookPath
+
+// notifyChannels lists the channels that can actually deliver a
+// notification right now: a desktop notifier that exists on this machine,
+// paired devices that have Web Push turned on, ntfy and webhooks.
+func notifyChannels(ctx context.Context) []string {
 	cfg, err := config.Load()
 	if err != nil {
 		cfg = config.Default()
 	}
 	var ch []string
 	if cfg.Notify.Desktop {
-		ch = append(ch, "desktop")
+		if name, _ := notify.DesktopCommand(runtime.GOOS, "t", "b", desktopLookPath); name != "" {
+			ch = append(ch, "desktop")
+		}
 	}
-	ch = append(ch, "paired devices (Web Push)")
+	if devs, err := inboxClient().Devices(ctx); err == nil {
+		n := 0
+		for _, d := range devs {
+			if d.PushOK && d.RevokedAt == nil {
+				n++
+			}
+		}
+		if n > 0 {
+			ch = append(ch, fmt.Sprintf("%d paired device(s) via Web Push", n))
+		}
+	}
 	if cfg.Notify.Ntfy.Topic != "" {
 		ch = append(ch, "ntfy topic "+cfg.Notify.Ntfy.Topic)
+	}
+	if bot, ok := telegramReady(cfg); ok {
+		ch = append(ch, "Telegram @"+bot)
 	}
 	if n := len(cfg.Notify.Webhooks); n > 0 {
 		ch = append(ch, fmt.Sprintf("%d webhook(s)", n))
 	}
 	return ch
 }
+
+// telegramReady reports whether Telegram is on, paired and has a token,
+// and names the bot.
+func telegramReady(cfg *config.Config) (string, bool) {
+	t := cfg.Notify.Telegram
+	if !t.Enabled || t.ChatID == 0 {
+		return "", false
+	}
+	k, err := telegram.LoadKeys(telegram.KeysPath())
+	if err != nil || k.Token == "" {
+		return "", false
+	}
+	return inboxOr(k.BotUsername, "bot"), true
+}
+
+// noChannelsHint is printed when nothing can reach the person yet.
+const noChannelsHint = "no notification channel can reach you yet — pair a phone with `pilothouse pair`" +
+	" (or `pilothouse notify telegram`, or `pilothouse notify ntfy`)"
 
 type versionInfo struct {
 	Version  string `json:"version"`
@@ -1081,18 +1211,24 @@ func newVersionCmd() *cobra.Command {
 // ---------------------------------------------------------------- setup
 
 func newSetupCmd() *cobra.Command {
-	var yes bool
+	var yes, noPhone bool
 	cmd := &cobra.Command{
 		Use:   "setup [--yes]",
-		Short: "Get going: install hooks, start the daemon, check notifications",
-		Long: `Setup finds your coding agents, shows what it will change, installs
-Pilothouse's hooks (backing up each settings file first), runs the daemon as a
-login service, and sends a test notification. Run it again any time: it
-only changes what is missing or out of date.`,
+		Short: "Get going: install hooks, start the daemon, reach your phone",
+		Long: `Setup finds your coding agents, shows the exact change to each settings file,
+installs Pilothouse's hooks (backing up each file first), runs the daemon as a
+login service, then helps your phone reach you: remote access with Tailscale
+and pairing (QR code right here), Telegram, or the ntfy app. It ends with a
+test notification and a short checklist. Run it again any time: it only
+changes what is missing or out of date.
+
+--yes accepts the defaults without asking and skips the phone steps (they
+need you to scan or tap something).`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return runSetup(cmd, yes) },
+		RunE: func(cmd *cobra.Command, _ []string) error { return runSetup(cmd, yes, noPhone) },
 	}
-	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "accept the defaults without asking")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "accept the defaults without asking (skips the phone steps)")
+	cmd.Flags().BoolVar(&noPhone, "no-phone", false, "skip remote access, pairing, Telegram and ntfy")
 	return cmd
 }
 
@@ -1100,6 +1236,47 @@ type setupUI struct {
 	w   io.Writer
 	in  *bufio.Reader
 	yes bool
+}
+
+// askNo asks a yes/no question whose default is no (optional extras).
+func (u *setupUI) askNo(q string) bool {
+	if u.yes {
+		fmt.Fprintf(u.w, "? %s [y/N] no\n", q)
+		return false
+	}
+	fmt.Fprintf(u.w, "? %s [y/N] ", q)
+	line, err := u.in.ReadString('\n')
+	if err != nil && line == "" {
+		fmt.Fprintln(u.w)
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	}
+	return false
+}
+
+// maxSetupDiff bounds the lines of each settings diff shown before asking.
+const maxSetupDiff = 40
+
+// printSetupDiff shows the change a dry run would make to each file.
+func printSetupDiff(w io.Writer, ch adapters.Change) {
+	for _, c := range append([]adapters.Change{ch}, ch.More...) {
+		if !c.Changed && c.Before == c.After {
+			continue
+		}
+		d := hookkit.Diff(tui.ShortPath(c.Path), c.Before, c.After)
+		if d == "" {
+			continue
+		}
+		lines := strings.Split(strings.TrimRight(d, "\n"), "\n")
+		if len(lines) > maxSetupDiff {
+			n := len(lines) - maxSetupDiff
+			lines = append(lines[:maxSetupDiff], fmt.Sprintf("… %d more line(s): `pilothouse hooks install --dry-run` shows everything", n))
+		}
+		fmt.Fprintln(w, indent(strings.Join(lines, "\n"), "      "))
+	}
 }
 
 // ask asks a yes/no question; the default is yes. With --yes it answers
@@ -1122,7 +1299,7 @@ func (u *setupUI) ask(q string) bool {
 	return false
 }
 
-func runSetup(cmd *cobra.Command, yes bool) error {
+func runSetup(cmd *cobra.Command, yes, noPhone bool) error {
 	ctx := cmd.Context()
 	w := cmd.OutOrStdout()
 	if !yes && !inboxStdinTerminal() {
@@ -1183,6 +1360,7 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 		}
 		fmt.Fprintf(w, "  • %s%s  %s\n", a.DisplayName(), ver, inboxOr(ch.Summary, "will add Pilothouse hooks"))
 		fmt.Fprintf(w, "      file: %s (a backup is written first)\n", tui.ShortPath(ch.Path))
+		printSetupDiff(w, ch)
 		toInstall = append(toInstall, a)
 	}
 	if found == 0 {
@@ -1207,6 +1385,7 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 		fmt.Fprintln(w, msg)
 		note("✓ " + a.DisplayName() + " hooks installed")
 	}
+	offerSuggestions(w, ui, opts, note) // agent settings (suggest.go)
 
 	// 2. Daemon.
 	fmt.Fprintln(w)
@@ -1215,7 +1394,7 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 	if h, err := client.New().Health(ctx); err == nil {
 		running = true
 		if h.Version != version.Version {
-			fmt.Fprintf(w, "  ! a daemon is running version %s; this binary is %s\n", h.Version, version.Version)
+			fmt.Fprintf(w, "  ! a daemon is running version %s; this binary is %s\n", oneLineText(h.Version), version.Version)
 		}
 	}
 	mgr := inboxServiceMgr(exe)
@@ -1226,6 +1405,10 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 			if err != nil {
 				fmt.Fprintf(w, "  ✗ service install failed: %v\n", err)
 				note("✗ service: " + err.Error())
+				// A reload can fail after stopping the old daemon; recheck
+				// so the fallback below starts one.
+				_, herr := client.New().Health(ctx)
+				running = herr == nil
 			} else {
 				usedService = true
 				for _, a := range res.Actions {
@@ -1252,26 +1435,65 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 	h, err := waitForHealth(ctx, inboxHealthWait)
 	daemonOK := err == nil
 	if daemonOK {
-		fmt.Fprintf(w, "  ✓ daemon running (pid %d, %s)\n", h.PID, h.Version)
+		fmt.Fprintf(w, "  ✓ daemon running (pid %d, %s)\n", h.PID, oneLineText(h.Version))
 		note("✓ daemon running")
 	} else {
-		fmt.Fprintf(w, "  ✗ the daemon isn't answering: %v\n", err)
+		fmt.Fprintf(w, "  ✗ the daemon isn't answering: %s\n", errLine(err))
 		note("✗ daemon not running — see `pilothouse doctor`")
 	}
 
-	// 3. Notifications.
-	if daemonOK {
-		if err := inboxClient().NotifyTest(ctx); err != nil {
-			fmt.Fprintf(w, "  ! test notification failed: %v\n", inboxErr(err, ""))
-			note("! test notification failed")
-		} else {
-			fmt.Fprintln(w, "  ✓ test notification sent ("+strings.Join(notifyChannels(), ", ")+")")
+	// 3. Phone: remote access, pairing, Telegram, ntfy.
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Phone")
+	paired := pairedDevices(ctx, daemonOK)
+	switch {
+	case noPhone:
+		fmt.Fprintln(w, "  · skipped (--no-phone)")
+		note("· phone steps skipped")
+	case yes:
+		fmt.Fprintln(w, "  · skipped with --yes: these need you to scan or tap something")
+		note("· phone: `pilothouse pair`, `pilothouse notify telegram` or `pilothouse notify ntfy` when you're ready")
+	default:
+		restart := setupPhone(ctx, ui, w, daemonOK, paired, note)
+		if restart && daemonOK {
+			// The daemon reads ntfy settings at start.
+			if usedService {
+				if err := mgr.Restart(ctx); err != nil {
+					fmt.Fprintf(w, "  ! restart the daemon to use ntfy: %v\n", err)
+				}
+			} else {
+				fmt.Fprintln(w, "  ! restart the daemon to use ntfy: `pilothouse stop && pilothouse start`")
+			}
+			if _, err := waitForHealth(ctx, inboxHealthWait); err != nil {
+				fmt.Fprintf(w, "  ✗ the daemon isn't answering after the restart: %s\n", errLine(err))
+			}
 		}
+		paired = pairedDevices(ctx, daemonOK)
 	}
 
-	// 4. Summary and next steps.
+	// 4. Test notification.
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Summary")
+	fmt.Fprintln(w, "Notifications")
+	if daemonOK {
+		if err := inboxClient().NotifyTest(ctx); err != nil {
+			fmt.Fprintf(w, "  ! test notification failed: %s\n", errLine(inboxErr(err, "")))
+			note("! test notification failed")
+		} else {
+			if ch := notifyChannels(ctx); len(ch) > 0 {
+				fmt.Fprintln(w, "  ✓ test notification sent ("+strings.Join(ch, ", ")+")")
+				note("✓ test notification sent")
+			} else {
+				fmt.Fprintln(w, "  ! "+noChannelsHint)
+				note("! no notification channel can reach you yet")
+			}
+		}
+	} else {
+		fmt.Fprintln(w, "  · skipped: the daemon isn't running")
+	}
+
+	// 5. Checklist and next steps.
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Checklist")
 	for _, s := range summary {
 		fmt.Fprintln(w, "  "+s)
 	}
@@ -1281,14 +1503,159 @@ func runSetup(cmd *cobra.Command, yes bool) error {
 	if _, err := os.Stat(paths.Policy()); errors.Is(err, os.ErrNotExist) {
 		fmt.Fprintln(tw, "  pilothouse policy init\twrite a starter policy (block force-push, ask before deploys, …)")
 	}
-	fmt.Fprintln(tw, "  pilothouse pair\tpair your phone to approve when you're away")
-	fmt.Fprintln(tw, "  pilothouse\topen the inbox")
+	if paired == 0 {
+		fmt.Fprintln(tw, "  pilothouse pair\tpair your phone to approve when you're away")
+	}
+	fmt.Fprintln(tw, "  pilothouse run claude\tstart an agent so replies from your phone go straight in (or codex, opencode)")
+	fmt.Fprintln(tw, "  pilothouse demo\ttry the phone app with pretend agents")
+	fmt.Fprintln(tw, "  pilothouse\topen the inbox in the terminal")
 	fmt.Fprintln(tw, "  pilothouse doctor\tcheck everything is wired up")
 	tw.Flush()
 	if !daemonOK {
 		return ExitError{Code: 1}
 	}
 	return nil
+}
+
+// pairedDevices counts paired, unrevoked devices (0 without a daemon).
+func pairedDevices(ctx context.Context, daemonOK bool) int {
+	n := 0
+	if !daemonOK {
+		return 0
+	}
+	if ds, err := inboxClient().Devices(ctx); err == nil {
+		for _, d := range ds {
+			if d.RevokedAt == nil {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// setupPhone offers remote access (Tailscale), pairing, Telegram and ntfy.
+// It reports whether the daemon must restart to pick up ntfy.
+func setupPhone(ctx context.Context, ui *setupUI, w io.Writer, daemonOK bool, paired int, note func(string)) (restart bool) {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(w, "  ✗ %v\n", err)
+		return false
+	}
+	remote := cfg.Web.PublicURL != ""
+	if remote {
+		fmt.Fprintf(w, "  ✓ remote access: %s\n", cfg.Web.PublicURL)
+	} else if setupTailscale(ctx, ui, w) {
+		remote = true
+		note("✓ remote access over Tailscale")
+	}
+	switch {
+	case !daemonOK:
+	case paired > 0:
+		fmt.Fprintf(w, "  ✓ %d paired device(s)\n", paired)
+		if remote && ui.askNo("Pair another phone or browser?") {
+			setupPair(ctx, ui, w, note)
+		}
+	case remote:
+		if ui.ask("Pair your phone now (scan a QR code)?") {
+			setupPair(ctx, ui, w, note)
+		} else {
+			note("· phone not paired (`pilothouse pair`)")
+		}
+	}
+
+	k, _ := telegram.LoadKeys(telegram.KeysPath())
+	if cfg.Notify.Telegram.Enabled && cfg.Notify.Telegram.ChatID != 0 && k.Token != "" {
+		fmt.Fprintf(w, "  ✓ Telegram: @%s\n", k.BotUsername)
+	} else if ui.askNo("Answer requests from Telegram too (buttons; works without Tailscale)?") {
+		fmt.Fprintln(w)
+		if ok, err := runNotifyTelegram(ctx, w, ui.in, tgOptions{}); err != nil {
+			fmt.Fprintf(w, "  ✗ Telegram: %v\n", err)
+			note("✗ Telegram not set up: " + err.Error())
+		} else if ok {
+			note("✓ Telegram connected")
+		}
+	}
+
+	if cfg.Notify.Ntfy.Topic != "" {
+		fmt.Fprintf(w, "  ✓ ntfy topic %s\n", cfg.Notify.Ntfy.Topic)
+	} else if ui.askNo("Send notifications to the ntfy app?") {
+		if topic, err := runNotifyNtfy(w, "", "", false); err != nil {
+			fmt.Fprintf(w, "  ✗ ntfy: %v\n", err)
+		} else {
+			note("✓ ntfy topic " + topic)
+			restart = true
+		}
+	}
+	return restart
+}
+
+// setupTailscale detects Tailscale and offers to serve the web app on the
+// tailnet. It reports whether remote access is now on.
+func setupTailscale(ctx context.Context, ui *setupUI, w io.Writer) bool {
+	bin, err := rmtTailscale.binary()
+	if err != nil {
+		fmt.Fprintln(w, "  · Tailscale isn't installed: your phone can reach this computer once it is (https://tailscale.com/download),")
+		fmt.Fprintln(w, "    then `pilothouse remote tailscale`. Telegram and ntfy work without it.")
+		return false
+	}
+	st, err := rmtTailscale.status(ctx, bin)
+	host := strings.TrimSuffix(st.Self.DNSName, ".")
+	switch {
+	case err != nil:
+		fmt.Fprintf(w, "  ! Tailscale: %v\n", err)
+		return false
+	case st.BackendState != "Running":
+		fmt.Fprintf(w, "  ! Tailscale is installed but %s — sign in (`tailscale up` or the Tailscale app), then `pilothouse remote tailscale`\n", rmtOr(st.BackendState, "stopped"))
+		return false
+	case host == "" || (st.CurrentTailnet != nil && !st.CurrentTailnet.MagicDNSEnabled):
+		fmt.Fprintln(w, "  ! Tailscale is connected, but MagicDNS is off: turn it on at https://login.tailscale.com/admin/dns, then `pilothouse remote tailscale`")
+		return false
+	case len(st.CertDomains) == 0:
+		fmt.Fprintln(w, "  ! Tailscale is connected, but HTTPS certificates are off (phones need HTTPS):")
+		fmt.Fprintln(w, "    enable them at https://login.tailscale.com/admin/dns → HTTPS Certificates, then `pilothouse remote tailscale`")
+		return false
+	}
+	fmt.Fprintf(w, "  ✓ Tailscale connected (%s), HTTPS certificates on\n", host)
+	if !ui.ask("Serve the web app on your tailnet at https://" + host + " (only your devices can reach it)?") {
+		return false
+	}
+	if err := rmtTailscaleOn(ctx, w); err != nil {
+		fmt.Fprintf(w, "  ✗ %v\n", err)
+		return false
+	}
+	return true
+}
+
+// setupPair shows a pairing QR code and waits for Enter, then reports
+// whether a new device paired.
+func setupPair(ctx context.Context, ui *setupUI, w io.Writer, note func(string)) {
+	c := rmtClient()
+	known := map[string]bool{}
+	if ds, err := c.Devices(ctx); err == nil {
+		for _, d := range ds {
+			known[d.ID] = true
+		}
+	}
+	p, err := c.Pair(ctx)
+	if err != nil {
+		fmt.Fprintf(w, "  ✗ pairing: %s\n", errLine(rmtErr(err, "pairing")))
+		return
+	}
+	rmtPrintPair(w, p, true)
+	fmt.Fprint(w, "  Scan it with your phone's camera and finish pairing there, then press Enter here. ")
+	_, _ = ui.in.ReadString('\n')
+	ds, err := c.Devices(ctx)
+	if err == nil {
+		for _, d := range ds {
+			if !known[d.ID] && d.RevokedAt == nil {
+				fmt.Fprintf(w, "  ✓ Paired %q. Turn on notifications in its Settings tab.\n", d.Name)
+				note("✓ paired " + oneLineText(d.Name))
+				return
+			}
+		}
+	}
+	fmt.Fprintln(w, "  · not paired yet: the code works for 10 minutes, or run `pilothouse pair` any time")
+	note("· phone not paired yet (`pilothouse pair`)")
 }
 
 func inboxOr(s, def string) string {
@@ -1299,6 +1666,25 @@ func inboxOr(s, def string) string {
 }
 
 // ---------------------------------------------------------------- doctor
+
+// shellNoise runs `$SHELL -c true` the way Codex runs hooks
+// (codex.ShellNoise) and returns what it printed on stdout (stderr is
+// harmless to hook replies).
+func shellNoise(context.Context) (shell, noise string, err error) {
+	shell = os.Getenv("SHELL")
+	if shell == "" {
+		shell = "/bin/sh"
+	}
+	out, err := codex.ShellNoise()
+	return shell, strings.TrimSpace(out), err
+}
+
+func inboxTrunc(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
 
 type checkLevel int
 
@@ -1349,6 +1735,7 @@ func newDoctorCmd() *cobra.Command {
 }
 
 func printDoctor(w io.Writer, checks []doctorCheck) {
+	forPrint(&checks) // a check quotes the daemon, files and other programs
 	width := 0
 	for _, c := range checks {
 		width = max(width, len([]rune(c.Name)))
@@ -1394,15 +1781,10 @@ func runDoctor(ctx context.Context) []doctorCheck {
 		add("binary", checkFail, exe, unstableExe(exe))
 	default:
 		onPath, perr := inboxLookPath("pilothouse")
-		if perr == nil {
-			if r, err := filepath.EvalSymlinks(onPath); err == nil {
-				onPath = r
-			}
-		}
 		switch {
 		case perr != nil:
 			add("binary", checkWarn, exe+" ("+version.Version+")", "pilothouse isn't on your PATH; hooks still work, but add its directory to PATH to use the CLI everywhere")
-		case onPath != exe:
+		case !samePath(onPath, exe):
 			add("binary", checkWarn, exe+" ("+version.Version+")", "`pilothouse` on your PATH is "+onPath+"; hooks and the service use the binary that ran setup — run `pilothouse setup` with the one you keep")
 		default:
 			add("binary", checkOK, exe+" ("+version.Version+")", "")
@@ -1455,6 +1837,7 @@ func runDoctor(ctx context.Context) []doctorCheck {
 
 	// Hooks per agent.
 	opts := adapters.InstallOptions{ShimPath: exe}
+	codexInstalled := false
 	for _, a := range liveAdapters() {
 		name := "hooks: " + a.DisplayName()
 		d := a.Detect()
@@ -1462,10 +1845,25 @@ func runDoctor(ctx context.Context) []doctorCheck {
 			add(name, checkInfo, "agent not found on this machine", "")
 			continue
 		}
+		if a.Kind() == api.AgentCodex {
+			codexInstalled = true
+		}
 		st, err := a.Status(opts)
+		var stale []string
+		if err == nil {
+			stale = StaleHookProblems(st.Path)
+		}
 		switch {
 		case err != nil:
 			add(name, checkFail, err.Error(), "")
+		case len(stale) > 0:
+			// A missing binary means the hooks fail now; a versioned
+			// Homebrew path works until the next `brew upgrade`.
+			level := checkWarn
+			if strings.Contains(strings.Join(stale, "\n"), "doesn't exist") {
+				level = checkFail
+			}
+			add(name, level, strings.Join(stale, "; "), "")
 		case st.Current:
 			add(name, checkOK, fmt.Sprintf("%d events wired in %s", len(st.Events), tui.ShortPath(st.Path)), "")
 		case st.Installed:
@@ -1476,6 +1874,28 @@ func runDoctor(ctx context.Context) []doctorCheck {
 			add(name, checkWarn, detail, "`pilothouse hooks install`")
 		default:
 			add(name, checkFail, "not installed — this agent's sessions are invisible to Pilothouse", "`pilothouse setup` or `pilothouse hooks install`")
+		}
+		if err == nil {
+			if level, detail, fix, ok := suggestionCheck(a, st); ok {
+				add("settings: "+a.DisplayName(), level, detail, fix)
+			}
+		}
+	}
+
+	// Shell noise: Codex runs every hook as `$SHELL -c "<command>"`, so
+	// anything the shell's startup files print (zsh reads ~/.zshenv even
+	// for -c) lands in front of the hook's JSON reply and Codex can't read
+	// it: remote allows fall back to Codex's own prompt.
+	if codexInstalled {
+		shell, noise, err := inboxShellNoise(ctx)
+		switch {
+		case err != nil:
+			add("shell", checkInfo, "couldn't check for shell startup output: "+err.Error(), "")
+		case noise != "":
+			add("shell", checkWarn, fmt.Sprintf("`%s -c true` prints %q — Codex can't read hook replies after it (remote approvals fall back to Codex's own prompt)", shell, inboxTrunc(noise, 60)),
+				"move whatever prints from your shell's always-read startup file (for zsh: ~/.zshenv) into an interactive-only one (~/.zshrc), or guard it with `[[ -o interactive ]]`")
+		default:
+			add("shell", checkOK, "`"+shell+" -c true` prints nothing (safe for Codex hooks)", "")
 		}
 	}
 
@@ -1545,7 +1965,11 @@ func runDoctor(ctx context.Context) []doctorCheck {
 	if devices > 0 {
 		ch = append(ch, fmt.Sprintf("%d paired device(s)", devices))
 	}
-	remote := cfg.Notify.Ntfy.Topic != "" || len(cfg.Notify.Webhooks) > 0 || devices > 0
+	tgBot, tgOK := telegramReady(cfg)
+	if tgOK {
+		ch = append(ch, "Telegram @"+tgBot)
+	}
+	remote := cfg.Notify.Ntfy.Topic != "" || len(cfg.Notify.Webhooks) > 0 || devices > 0 || tgOK
 	switch {
 	case len(ch) == 0:
 		add("notifications", checkWarn, "no channels configured", "`pilothouse pair` to get pushes on your phone")
@@ -1553,6 +1977,43 @@ func runDoctor(ctx context.Context) []doctorCheck {
 		add("notifications", checkWarn, strings.Join(ch, ", ")+" — nothing reaches you when you're away", "`pilothouse pair` to approve from your phone")
 	default:
 		add("notifications", checkOK, strings.Join(ch, ", "), "")
+	}
+
+	// Telegram.
+	if c := doctorTelegram(ctx, cfg); c != nil {
+		add(c.Name, c.level, c.Detail, c.Fix)
+	}
+
+	// Keep-awake (workstream B fills doctorKeepAwake).
+	if doctorKeepAwake != nil {
+		if c := doctorKeepAwake(ctx, cfg); c != nil {
+			add(c.Name, c.level, c.Detail, c.Fix)
+		}
+	}
+
+	// Where "Open in herdr / Terminal" opens sessions.
+	if cfg.Desktop.Open == desktop.ModeOff {
+		add("desktop", checkInfo, "opening sessions on this computer is off", "")
+	} else {
+		dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		info, why := desktop.New(cfg.Desktop.Open, cfg.Desktop.TerminalApp, cfg.Desktop.HerdrSession, "", "").Check(dctx)
+		cancel()
+		tasks := ""
+		if cfg.Desktop.OpenTasks {
+			tasks = "; tasks from your phone open there as they start"
+		}
+		switch info.Target {
+		case api.DesktopHerdr:
+			add("desktop", checkOK, "sessions open in a new herdr tab"+tasks, "")
+		case api.DesktopTerminal:
+			add("desktop", checkOK, "sessions open in a "+info.Label+" window (herdr isn't running)"+tasks, "")
+		default:
+			reason := "nothing to open them in"
+			if why != nil {
+				reason = strings.TrimPrefix(why.Error(), desktop.ErrUnavailable.Error()+": ")
+			}
+			add("desktop", checkInfo, "sessions can't be opened on this computer: "+reason, "start herdr to open sessions and tasks in a herdr tab")
+		}
 	}
 
 	// Remote URL.

@@ -9,7 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/xasdta/pilothouse/internal/version"
+	"github.com/sabr-software/pilothouse/internal/termsafe"
+	"github.com/sabr-software/pilothouse/internal/version"
 )
 
 // ExitError carries a specific exit code out of a command.
@@ -48,8 +49,11 @@ the terminal at your desk, or your phone when you're away.`,
 	}
 	// inbox.go (workstream F)
 	add("start", newSetupCmd(), newDoctorCmd())
+	add("start", newDemoCmd()) // demo.go (workstream F, 0.2)
 	add("work", newInboxCmd(), newLsCmd(), newApproveCmd(), newDenyCmd(), newLogCmd(), newExplainCmd())
 	add("work", newPresenceCmds()...)
+	// answer.go (0.2 workstream A)
+	add("work", newAnswerCmd())
 	add("admin", newServiceCmd(), newNotifyCmd(), newVersionCmd())
 	// daemon.go (workstream A)
 	add("admin", newDaemonCmd(), newStartCmd(), newStopCmd(), newStatusCmd())
@@ -57,10 +61,13 @@ the terminal at your desk, or your phone when you're away.`,
 	add("admin", newHooksCmd(), newHookShimCmd())
 	// policy.go (workstream C)
 	add("work", newPolicyCmd())
+	add("work", newUsageCmd(), newActivityCmd()) // usage.go (0.2 workstream C)
 	// run.go (workstream D)
 	add("run", newRunCmd(), newAttachCmd(), newHolderCmd(), newTaskCmd())
 	// remote.go (workstream E)
-	add("remote", newPairCmd(), newDevicesCmd(), newRemoteCmd(), newOpenCmd())
+	add("remote", newPairCmd(), newDevicesCmd(), newRemoteCmd(), newLinkCmd(), newOpenCmd())
+	// reply.go (0.2 workstream B)
+	add("work", newReplyCmd())
 	return root
 }
 
@@ -76,6 +83,7 @@ func Main(args []string) int {
 	if errors.As(err, &ee) {
 		return ee.Code
 	}
-	fmt.Fprintln(os.Stderr, "pilothouse:", err)
+	// The message may quote the daemon, which quotes agents (see safe.go).
+	fmt.Fprintln(os.Stderr, "pilothouse:", termsafe.Text(err.Error()))
 	return 1
 }

@@ -9,7 +9,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"gopkg.in/yaml.v3"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // Limits that keep a policy file from becoming a performance problem at
@@ -86,13 +86,17 @@ type rule struct {
 	match       []fieldMatch    // AND-ed
 	when        cel.Program     // nil = no `when:`
 	whenSrc     string
+	matchSrc    map[string][]string // the match: block as written, for listings
+	// shellAware rules (managed and preset) match `command:` per simple
+	// command (shellmatch.go).
+	shellAware bool
 	// check replaces match/when for built-in rules implemented in Go.
 	check func(*evalCtx) (bool, string)
 }
 
 var (
 	knownKinds  = []string{string(api.ToolShell), string(api.ToolEdit), string(api.ToolRead), string(api.ToolWeb), string(api.ToolMCP), string(api.ToolOther)}
-	knownAgents = []string{string(api.AgentClaude), string(api.AgentCodex), string(api.AgentGeneric)}
+	knownAgents = []string{string(api.AgentClaude), string(api.AgentCodex), string(api.AgentOpenCode), string(api.AgentGrok), string(api.AgentGeneric)}
 	topKeys     = []string{"version", "rules"}
 	ruleKeys    = []string{"name", "description", "match", "when", "action", "message", "agents"}
 	matchKeys   = []string{"agent", "tool", "kind", "command", "path", "cwd", "repo", "branch"}
@@ -272,7 +276,7 @@ func (p *parser) rule(n *yaml.Node, idx int) *rule {
 		p.errf(n, "%s: needs `match:` and/or `when:` (to match every call use `match: {tool: \"*\"}`)", label)
 	}
 	if matchNode != nil {
-		r.match = p.match(matchNode, label)
+		r.match, r.matchSrc = p.match(matchNode, label)
 	}
 	if whenNode != nil {
 		src := p.str(whenNode, "when")
@@ -290,21 +294,23 @@ func (p *parser) rule(n *yaml.Node, idx int) *rule {
 	return r
 }
 
-func (p *parser) match(n *yaml.Node, label string) []fieldMatch {
+func (p *parser) match(n *yaml.Node, label string) ([]fieldMatch, map[string][]string) {
 	if n.Kind != yaml.MappingNode {
 		p.errf(n, "%s: `match:` must be a mapping, e.g. {tool: Bash, command: \"git push*\"}", label)
-		return nil
+		return nil, nil
 	}
 	if len(n.Content) == 0 {
 		p.errf(n, "%s: `match:` is empty", label)
-		return nil
+		return nil, nil
 	}
 	var out []fieldMatch
+	src := map[string][]string{}
 	p.eachKey(n, matchKeys, label+" match", func(k string, kn, v *yaml.Node) {
 		f := matchFieldNames[k]
 		fm := fieldMatch{field: f}
 		for _, s := range p.strList(v, "match."+k) {
 			pat := s.Value
+			src[k] = append(src[k], pat)
 			mode := globText
 			switch f {
 			case fKind:
@@ -318,22 +324,28 @@ func (p *parser) match(n *yaml.Node, label string) []fieldMatch {
 					continue
 				}
 			case fPath, fCwd, fRepo:
-				mode, pat = globPath, pathPattern(pat, p.home)
+				mode = globPath
 			case fBranch:
 				mode = globPath
 			}
-			g, err := compileGlob(pat, mode)
-			if err != nil {
-				p.errf(s, "%s: match.%s: %v", label, k, err)
-				continue
+			pats := []string{pat}
+			if f == fPath || f == fCwd || f == fRepo {
+				pats = pathPatterns(pat, p.home)
 			}
-			fm.globs = append(fm.globs, g)
+			for _, pat := range pats {
+				g, err := compileGlob(pat, mode)
+				if err != nil {
+					p.errf(s, "%s: match.%s: %v", label, k, err)
+					break
+				}
+				fm.globs = append(fm.globs, g)
+			}
 		}
 		if len(fm.globs) > 0 {
 			out = append(out, fm)
 		}
 	})
-	return out
+	return out, src
 }
 
 // str reads a scalar. Non-scalars are reported, returning "".

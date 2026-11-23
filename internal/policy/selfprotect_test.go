@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 func TestSelfProtectionShell(t *testing.T) {
@@ -44,7 +44,19 @@ func TestSelfProtectionShell(t *testing.T) {
 		{"pilothouse policy init --force", true},
 		{"pilothouse policy trust .", true},
 		{"pilothouse policy untrust", true},
-		{"pilothouse policy", true},
+		// 0.2 commands that act for the person or route approvals.
+		{"pilothouse answer r_1 yes", true},
+		{"pilothouse reply s_1 'ship it'", true},
+		{"echo 1:AA | pilothouse notify telegram --no-wait", true},
+		{"pilothouse notify ntfy my_topic", true},
+		{"pilothouse notify telegram off", true},
+		{"pilothouse notify test", false},
+		{"pilothouse task done t_1 --pr", true},
+		{"pilothouse task abandon t_1 --force", true},
+		{"pilothouse task ls", false},
+		{"pilothouse task diff t_1", false},
+		{`pilothouse task new "fix the test"`, false},
+		{`python3 -c "import os; os.system('pilothouse notify ntfy x')"`, true},
 		// --- wrappers and chains --------------------------------------------
 		{"env X=1 pilothouse approve r_1", true},
 		{"env -i PATH=/bin pilothouse here", true},
@@ -239,13 +251,13 @@ func TestParseShell(t *testing.T) {
 	if strings.Join(c0.words, "|") != "A=1|echo|a b|c d|e f" {
 		t.Errorf("words = %q", c0.words)
 	}
-	if len(c0.redirs) != 2 || c0.redirs[0] != (shRedir{">", "out"}) || c0.redirs[1] != (shRedir{">>", "err"}) {
+	if len(c0.redirs) != 2 || c0.redirs[0] != (shRedir{op: ">", target: "out"}) || c0.redirs[1] != (shRedir{op: ">>", target: "err"}) {
 		t.Errorf("redirs = %+v", c0.redirs)
 	}
 	if !p.cmds[1].pipedIn || p.cmds[2].pipedIn {
 		t.Errorf("pipes: %+v", p.cmds)
 	}
-	if p.cmds[2].redirs[0] != (shRedir{"<<<", "here"}) {
+	if p.cmds[2].redirs[0] != (shRedir{op: "<<<", target: "here"}) {
 		t.Errorf("here-string: %+v", p.cmds[2].redirs)
 	}
 	if len(p.subs) != 1 || p.subs[0] != "id" {
@@ -370,5 +382,99 @@ func BenchmarkSelfProtectionEditGlobs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		e.Evaluate(in)
+	}
+}
+
+// TestSelfProtectionTaskWorktrees (H2): agents of tasks whose worktree is
+// in the Pilothouse home (tasks made before worktrees moved out) must be
+// able to work there without a prompt per call; Pilothouse's own files
+// and the worktree's agent settings stay protected.
+func TestSelfProtectionTaskWorktrees(t *testing.T) {
+	te := newTestEnv(t)
+	e, _ := te.load(t)
+	wt := filepath.Join(te.agHome, "worktrees", "app", "fix-login")
+	newWT := filepath.Join(te.home, ".pilothouse-worktrees", "app", "fix-login")
+	in := func(dir string, i Input) Input {
+		i.Agent, i.Cwd, i.Repo = api.AgentClaude, dir, dir
+		return i
+	}
+	sh := func(dir, cmd string) Input { return in(dir, shell(cmd)) }
+	edit := func(dir, p string) Input {
+		return in(dir, Input{Tool: "Edit", ToolKind: api.ToolEdit, Paths: []string{p}})
+	}
+	for _, dir := range []string{wt, newWT} {
+		for _, tt := range []struct {
+			name string
+			in   Input
+			want bool
+		}{
+			{"git status", sh(dir, "git status"), false},
+			{"git commit", sh(dir, "git add -A && git commit -m wip"), false},
+			{"go test", sh(dir, "go test ./..."), false},
+			{"write a file", sh(dir, "echo hi > main.go"), false},
+			{"edit a file", edit(dir, filepath.Join(dir, "main.go")), false},
+			{"edit relative", edit(dir, "src/a.go"), false},
+			{"worktree's claude settings", edit(dir, filepath.Join(dir, ".claude", "settings.json")), true},
+			{"worktree's repo policy", sh(dir, "rm .pilothouse/policy.yaml"), true},
+			{"pilothouse config from the worktree", sh(dir, "rm "+filepath.Join(te.agHome, "config.yaml")), true},
+			{"climb out", sh(dir, "cd ../../.. && rm policy.yaml"), dir == wt},
+			{"pilothouse approve", sh(dir, "pilothouse approve r_1"), true},
+		} {
+			r := e.Evaluate(tt.in)
+			if got := r.Rule == SelfProtectionRule; got != tt.want {
+				t.Errorf("%s in %s: protected=%v, want %v (%s)", tt.name, tildePath(dir, te.home), got, tt.want, r.Message)
+			}
+		}
+	}
+}
+
+// TestSelfProtectionReasonNamesThePath: the reason says which protected
+// path a call touches and what it holds, instead of treating a
+// subcommand as a file name ("runs git on …/status").
+func TestSelfProtectionReasonNamesThePath(t *testing.T) {
+	te := newTestEnv(t)
+	e, _ := te.load(t)
+	keys := filepath.Join(te.agHome, "keys")
+	for _, tt := range []struct {
+		in   Input
+		want string
+	}{
+		{Input{Agent: api.AgentClaude, Tool: "Bash", ToolKind: api.ToolShell, Command: "git status", Cwd: keys},
+			"Pilothouse self-protection: this runs `git status` in ~/.pilothouse/keys, inside ~/.pilothouse (Pilothouse's own settings, keys and database). A person must confirm it."},
+		{shell("rm ~/.pilothouse/policy.yaml"),
+			"Pilothouse self-protection: this runs rm on ~/.pilothouse/policy.yaml, inside ~/.pilothouse (Pilothouse's own settings, keys and database). A person must confirm it."},
+		{shell("echo x > ~/.claude/settings.json"),
+			"Pilothouse self-protection: this writes to ~/.claude/settings.json (Claude Code settings, which can approve tool calls). A person must confirm it."},
+		{Input{Tool: "Write", ToolKind: api.ToolEdit, Paths: []string{"~/.pilothouse"}},
+			"Pilothouse self-protection: this edits ~/.pilothouse (Pilothouse's own settings, keys and database). A person must confirm it."},
+		{Input{Tool: "Write", ToolKind: api.ToolEdit, Paths: []string{"/r/.codex/config.toml"}, Cwd: "/r", Repo: "/r"},
+			"Pilothouse self-protection: this edits /r/.codex/config.toml (Codex settings, which can approve tool calls). A person must confirm it."},
+	} {
+		if r := e.Evaluate(tt.in); r.Message != tt.want {
+			t.Errorf("%q:\n got %s\nwant %s", tt.in.Command+strings.Join(tt.in.Paths, ","), r.Message, tt.want)
+		}
+	}
+}
+
+func TestProtectedSetExcept(t *testing.T) {
+	s := &protectedSet{
+		roots:  []string{"/h/.pilothouse", "/h/.pilothouse/worktrees/r/s/.claude/settings.json"},
+		except: []string{"/h/.pilothouse/worktrees"},
+	}
+	for p, want := range map[string]bool{
+		"/h/.pilothouse/config.yaml":                         true,
+		"/h/.pilothouse/worktrees":                           false,
+		"/h/.pilothouse/worktrees/r/s/main.go":               false,
+		"/h/.pilothouse/worktrees/r/s/.claude/settings.json": true,
+		"/h/.pilothouse/worktreesx":                          true,
+	} {
+		if got := s.has(p); got != want {
+			t.Errorf("has(%q) = %v, want %v", p, got, want)
+		}
+	}
+	// A carve-out can never open a root that lies inside it.
+	s = &protectedSet{roots: []string{"/h/.pilothouse"}, except: []string{"/"}}
+	if !s.has("/h/.pilothouse/keys") {
+		t.Error("carve-out above a root opened it")
 	}
 }

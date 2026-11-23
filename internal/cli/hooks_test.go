@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,9 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/adapters/all"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/adapters/all"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 // hkEnv isolates a test (BUILD-SPEC invariant 1) and returns the env for
@@ -36,7 +38,10 @@ func hkEnv(t *testing.T) []string {
 	t.Setenv("CODEX_HOME", "")
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "PILOTHOUSE_") && !strings.HasPrefix(kv, "TMUX=") && !strings.HasPrefix(kv, "CODEX_HOME=") {
+		// The messaging endpoint of whatever Claude session runs the
+		// tests stays out: tests set their own.
+		if !strings.HasPrefix(kv, "PILOTHOUSE_") && !strings.HasPrefix(kv, "TMUX=") && !strings.HasPrefix(kv, "CODEX_HOME=") &&
+			!strings.HasPrefix(kv, "CLAUDE_CODE_MESSAGING_") {
 			env = append(env, kv)
 		}
 	}
@@ -52,6 +57,9 @@ var (
 // TestMain removes the pilothouse binary the shim tests build (shared by
 // several tests, so no single t.TempDir can own it).
 func TestMain(m *testing.M) {
+	// The tests may run inside an agent session (an agent running go
+	// test); the guard itself is tested in TestNotifyGuard.
+	notifySelfCheck = func() error { return nil }
 	code := m.Run()
 	if hkBin != "" {
 		os.RemoveAll(filepath.Dir(hkBin))
@@ -69,7 +77,7 @@ func hkBinary(t *testing.T) string {
 			return
 		}
 		hkBin = filepath.Join(dir, "pilothouse")
-		out, err := exec.Command("go", "build", "-o", hkBin, "github.com/xasdta/pilothouse/cmd/pilothouse").CombinedOutput()
+		out, err := exec.Command("go", "build", "-o", hkBin, "github.com/sabr-software/pilothouse/cmd/pilothouse").CombinedOutput()
 		if err != nil {
 			hkBinErr = err
 			t.Logf("%s", out)
@@ -157,7 +165,10 @@ func TestShimNoDaemonFailsOpen(t *testing.T) {
 		if res.code != 0 || res.stdout != "" || res.stderr != "" {
 			t.Errorf("%s: %+v", fx, res)
 		}
-		if res.took > 2*time.Second {
+		// With no daemon the dial fails at once; the bound only guards against a
+		// hang, which would last at least maxShimTimeout. It includes process
+		// start, which takes seconds under -race on a loaded machine.
+		if res.took > maxShimTimeout/2 {
 			t.Errorf("%s: took %v", fx, res.took)
 		}
 	}
@@ -216,6 +227,59 @@ func TestShimForwardsToDaemon(t *testing.T) {
 	}
 }
 
+// Claude's messaging endpoint travels in its own field, never in Env.
+func TestShimForwardsMessagingEndpoint(t *testing.T) {
+	env := hkEnv(t)
+	env = append(env, "CLAUDE_CODE_MESSAGING_SOCKET=/tmp/cc-socks/123.sock", "CLAUDE_CODE_MESSAGING_TOKEN=tok-shim-test")
+	got := hkFakeDaemon(t, func(adapters.HookEnvelope) (adapters.HookResponse, time.Duration) {
+		return adapters.HookResponse{}, 0
+	})
+	if res := hkRunShim(t, env, hkFixture(t, "pre_tool_bash"), "claude", "PreToolUse"); res.code != 0 {
+		t.Fatalf("shim: %+v", res)
+	}
+	e := <-got
+	if e.Messaging == nil || e.Messaging.Socket != "/tmp/cc-socks/123.sock" || e.Messaging.Token != "tok-shim-test" {
+		t.Fatalf("messaging = %+v", e.Messaging)
+	}
+	for k, v := range e.Env {
+		if strings.Contains(k, "MESSAGING") || strings.Contains(v, "tok-shim-test") {
+			t.Fatalf("endpoint leaked into Env: %v", e.Env)
+		}
+	}
+}
+
+func TestMessagingEndpoint(t *testing.T) {
+	long := "/" + strings.Repeat("x", maxMessagingField)
+	for _, c := range []struct {
+		sock, tok string
+		ok        bool
+	}{
+		{"/tmp/cc-socks/1.sock", "t0k", true},
+		{"", "t0k", false},
+		{"/tmp/cc-socks/1.sock", "", false},
+		{"relative.sock", "t0k", false},
+		{long, "t0k", false},
+		{"/tmp/x.sock", strings.Repeat("t", maxMessagingField+1), false},
+		{"/tmp/x\n.sock", "t0k", false},
+		{"/tmp/x.sock", "t0k\nmore", false},
+	} {
+		env := map[string]string{envMessagingSocket: c.sock, envMessagingToken: c.tok}
+		got := messagingEndpoint(func(k string) string { return env[k] })
+		if (got != nil) != c.ok {
+			t.Errorf("messagingEndpoint(%q, %q) = %+v, want ok=%v", c.sock, c.tok, got, c.ok)
+		}
+	}
+	// Only Claude's envelopes carry it.
+	t.Setenv(envMessagingSocket, "/tmp/cc-socks/1.sock")
+	t.Setenv(envMessagingToken, "t0k")
+	if e := hookEnvelope(api.AgentCodex, nil, []byte(`{}`)); e.Messaging != nil {
+		t.Fatalf("codex envelope has messaging: %+v", e.Messaging)
+	}
+	if e := hookEnvelope(api.AgentClaude, nil, []byte(`{}`)); e.Messaging == nil {
+		t.Fatal("claude envelope lacks messaging")
+	}
+}
+
 func TestShimRelaysExitCodeAndStderr(t *testing.T) {
 	env := hkEnv(t)
 	hkFakeDaemon(t, func(adapters.HookEnvelope) (adapters.HookResponse, time.Duration) {
@@ -256,27 +320,88 @@ func TestShimPermissionWaits(t *testing.T) {
 }
 
 func TestReadHookStdin(t *testing.T) {
-	if b, ok := readHookStdin(strings.NewReader(`{"a":1}`), time.Second); !ok || string(b) != `{"a":1}` {
-		t.Errorf("small: %q %v", b, ok)
+	if b, err := readHookStdin(strings.NewReader(`{"a":1}`), time.Second); err != nil || string(b) != `{"a":1}` {
+		t.Errorf("small: %q %v", b, err)
 	}
-	if _, ok := readHookStdin(strings.NewReader(""), time.Second); ok {
+	if _, err := readHookStdin(strings.NewReader(""), time.Second); err == nil {
 		t.Error("empty accepted")
 	}
-	if _, ok := readHookStdin(bytes.NewReader(make([]byte, maxHookPayload+1)), time.Second); ok {
-		t.Error("oversized accepted")
+	if b, err := readHookStdin(bytes.NewReader(make([]byte, 5<<20)), 5*time.Second); err != nil || len(b) != 5<<20 {
+		t.Errorf("5 MB payload: %d bytes, %v", len(b), err)
+	}
+	if _, err := readHookStdin(bytes.NewReader(make([]byte, maxHookPayload+1)), 5*time.Second); !errors.Is(err, errHookTooLarge) {
+		t.Errorf("oversized: %v", err)
 	}
 	pr, pw := net.Pipe() // never closed: the writer hangs
 	defer pr.Close()
 	defer pw.Close()
 	start := time.Now()
-	if _, ok := readHookStdin(pr, 100*time.Millisecond); ok || time.Since(start) > time.Second {
+	if _, err := readHookStdin(pr, 100*time.Millisecond); err == nil || time.Since(start) > time.Second {
 		t.Error("hung writer not timed out")
+	}
+}
+
+// TestShimOversizedPayload is the QA M6 regression: a payload over the
+// limit is never "allowed by omission": with fail_closed a pre_tool is
+// denied, and a warning goes to stderr; a PostToolUse is left alone.
+func TestShimOversizedPayload(t *testing.T) {
+	hkEnv(t)
+	if err := os.WriteFile(paths.Config(), []byte("approvals:\n  fail_closed: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := func(event string) []byte {
+		var b bytes.Buffer
+		b.WriteString(`{"session_id":"s1","hook_event_name":"` + event + `","tool_name":"Write","tool_input":{"content":"`)
+		b.Write(bytes.Repeat([]byte("a"), maxHookPayload))
+		b.WriteString(`"}}`)
+		return b.Bytes()
+	}
+	var out, errb bytes.Buffer
+	runShim([]string{"claude"}, bytes.NewReader(big("PreToolUse")), &out, &errb)
+	if !strings.Contains(out.String(), `"permissionDecision":"deny"`) || !strings.Contains(errb.String(), "not checked by policy") {
+		t.Fatalf("oversized pre_tool: stdout %q stderr %q", out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	runShim([]string{"claude"}, bytes.NewReader(big("PostToolUse")), &out, &errb)
+	if strings.Contains(out.String(), "deny") || !strings.Contains(errb.String(), "not checked by policy") {
+		t.Fatalf("oversized post_tool: stdout %q stderr %q", out.String(), errb.String())
+	}
+}
+
+// TestShimForwardsLargePayload: a 5 MB payload (over the old 4 MB cap)
+// reaches the daemon for policy evaluation.
+func TestShimForwardsLargePayload(t *testing.T) {
+	// What's checked is that 5 MB gets through, not how fast: under -race
+	// with the whole suite running it can take longer than the 7 s budget
+	// (TestHookTimeout checks the budgets).
+	prev := shimDeadline
+	shimDeadline = func(adapters.Adapter, adapters.HookKind, int) time.Duration { return time.Minute }
+	t.Cleanup(func() { shimDeadline = prev })
+	env := hkEnv(t)
+	got := hkFakeDaemon(t, func(adapters.HookEnvelope) (adapters.HookResponse, time.Duration) {
+		return adapters.HookResponse{Stdout: `{"ok":true}`}, 0
+	})
+	payload := []byte(`{"session_id":"s1","hook_event_name":"PreToolUse","tool_name":"Write","tool_use_id":"t","cwd":"/tmp","tool_input":{"file_path":"/tmp/x","content":"` +
+		strings.Repeat("a", 5<<20) + `"}}`)
+	res := hkRunShim(t, env, payload, "claude")
+	if res.stdout != `{"ok":true}` {
+		t.Fatalf("shim: %+v", res)
+	}
+	select {
+	case e := <-got:
+		if len(e.Payload) != len(payload) {
+			t.Fatalf("forwarded %d bytes, want %d", len(e.Payload), len(payload))
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("daemon never got the hook")
 	}
 }
 
 func TestHookTimeout(t *testing.T) {
 	cl := all.Get("claude")
-	if hookTimeout(cl, adapters.HookPermission) != 600*time.Second || hookTimeout(cl, adapters.HookPreTool) != 2*time.Second || hookTimeout(cl, adapters.HookSessionEnd) != time.Second {
+	if hookTimeout(cl, adapters.HookPermission, 0) != 600*time.Second || hookTimeout(cl, adapters.HookPreTool, 0) != 2*time.Second || hookTimeout(cl, adapters.HookSessionEnd, 0) != time.Second ||
+		hookTimeout(cl, adapters.HookPreTool, 5<<20) != 7*time.Second || hookTimeout(cl, adapters.HookPreTool, 60<<20) != 20*time.Second {
 		t.Error("timeouts")
 	}
 }
@@ -326,7 +451,7 @@ func TestHooksCommands(t *testing.T) {
 	}
 	out, _, _ = run("hooks", "status", "--json")
 	var rows []hookStatusJSON
-	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != 2 || !rows[0].Status.Current || rows[1].Status.Installed {
+	if err := json.Unmarshal([]byte(out), &rows); err != nil || len(rows) != len(all.List()) || !rows[0].Status.Current || rows[1].Status.Installed {
 		t.Errorf("status --json: %v\n%s", err, out)
 	}
 	out, _, err = run("hooks", "install", "--agent", "claude")
@@ -347,11 +472,11 @@ func TestHooksCommands(t *testing.T) {
 
 func TestHookTargetsNothingFound(t *testing.T) {
 	hkEnv(t)
-	t.Setenv("PATH", t.TempDir()) // no claude/codex binaries either
+	t.Setenv("PATH", t.TempDir()) // no agent binaries either
 	if _, err := hookTargets("", true); err == nil || !strings.Contains(err.Error(), "--agent") {
 		t.Errorf("err = %v", err)
 	}
-	if ts, err := hookTargets("", false); err != nil || len(ts) != 2 {
+	if ts, err := hookTargets("", false); err != nil || len(ts) != len(all.List()) {
 		t.Errorf("status targets: %v %v", ts, err)
 	}
 	if ts, err := hookTargets("Codex", true); err != nil || len(ts) != 1 {

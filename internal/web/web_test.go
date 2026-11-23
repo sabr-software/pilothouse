@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,11 +26,11 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/core"
-	"github.com/xasdta/pilothouse/internal/notify"
-	"github.com/xasdta/pilothouse/internal/web/webtest"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/notify"
+	"github.com/sabr-software/pilothouse/internal/web/webtest"
 )
 
 var _ notify.Pusher = (*Server)(nil)
@@ -79,7 +80,10 @@ func isolate(t *testing.T) string {
 
 func openDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	// As the daemon opens it (store.DB.SQL): BEGIN takes the write lock, so
+	// a transaction that reads before it writes waits instead of failing
+	// when another one wrote meanwhile.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_txlock=immediate")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +556,7 @@ func TestSecurityHeadersAndStatic(t *testing.T) {
 
 func TestLocalRoutesFailClosedWithoutGuard(t *testing.T) {
 	e := newEnv(t, func(d *Deps) { d.LocalGuard = nil })
-	for _, p := range []string{"/v1/pair", "/v1/login-link"} {
+	for _, p := range []string{"/v1/pair", "/v1/login-link", "/v1/link/code"} {
 		if w := e.localDo("POST", p); w.Code != 500 {
 			t.Errorf("%s without guard: %d", p, w.Code)
 		}
@@ -565,8 +569,8 @@ func TestLocalRoutesFailClosedWithoutGuard(t *testing.T) {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeErr(w, 403, "agent_caller", "no") })
 		}
 	})
-	if guarded != 4 {
-		t.Fatalf("guard applied to %d routes, want 4", guarded)
+	if want := len(e2.srv.LocalRoutes()); guarded != want || want != 9 {
+		t.Fatalf("guard applied to %d of %d routes (want 9: pairing, devices and linking)", guarded, want)
 	}
 	if w := e2.localDo("POST", "/v1/pair"); w.Code != 403 {
 		t.Fatalf("guarded pair: %d", w.Code)
@@ -701,13 +705,13 @@ func TestDecideClockSkewAndValidation(t *testing.T) {
 	if w := e.do("POST", path, map[string]any{"behavior": "allow"}, reqOpt{cookie: ck}); w.Code == 200 {
 		t.Fatal("unsigned decision accepted")
 	}
-	// Deny with a message works.
+	// Deny works (a message goes through the signed /respond instead:
+	// TestV1DecideTakesNoUnsignedMessage).
 	d := e.signed(k, "r_skew000001", api.BehaviorDeny, api.ScopeOnce)
-	d.Message = "use a PR"
 	if w := e.do("POST", path, d, reqOpt{cookie: ck}); w.Code != 200 {
 		t.Fatalf("deny: %d %s", w.Code, w.Body)
 	}
-	if ds := e.fc.Decisions(); len(ds) != 1 || ds[0].Message != "use a PR" {
+	if ds := e.fc.Decisions(); len(ds) != 1 || ds[0].Behavior != api.BehaviorDeny || ds[0].Message != "" {
 		t.Fatalf("decisions = %+v", ds)
 	}
 	// Unknown request.
@@ -939,21 +943,21 @@ func TestSSEResync(t *testing.T) {
 func TestActionTokens(t *testing.T) {
 	e := newEnv(t)
 	e.openRequest("r_action0001")
-	if u := e.srv.ActionURL("r_action0001", api.BehaviorAllow); u != "" {
+	if u := e.srv.DenyURL("r_action0001"); u != "" {
 		t.Fatalf("action URL without public URL: %q", u)
 	}
 	e.cfg.Web.PublicURL = "https://mac.tail1.ts.net"
 	e.srv.pubURL = normalizePublicURL(e.cfg.Web.PublicURL)
-	allow := e.srv.ActionURL("r_action0001", api.BehaviorAllow)
-	deny := e.srv.ActionURL("r_action0001", api.BehaviorDeny)
-	if !strings.HasPrefix(allow, "https://mac.tail1.ts.net/api/actions/") || allow == deny {
-		t.Fatalf("allow=%q deny=%q", allow, deny)
+	deny := e.srv.DenyURL("r_action0001")
+	other := e.srv.DenyURL("r_action0001")
+	if !strings.HasPrefix(deny, "https://mac.tail1.ts.net/api/actions/") || deny == other {
+		t.Fatalf("deny=%q other=%q", deny, other)
 	}
-	if e.srv.ActionURL("r_missing0001", api.BehaviorAllow) != "" || e.srv.ActionURL("r_action0001", api.BehaviorAsk) != "" {
-		t.Fatal("action URL for unknown request or bad behavior")
+	if e.srv.DenyURL("r_missing0001") != "" || e.srv.DenyURL("") != "" {
+		t.Fatal("action URL for an unknown request")
 	}
 	// Tokens are stored hashed.
-	tok := allow[strings.LastIndex(allow, "/")+1:]
+	tok := deny[strings.LastIndex(deny, "/")+1:]
 	var n int
 	_ = e.db.QueryRow(`SELECT COUNT(*) FROM web_action_tokens WHERE token_hash = ?`, tok).Scan(&n)
 	if n != 0 {
@@ -962,20 +966,20 @@ func TestActionTokens(t *testing.T) {
 	pathOf := func(u string) string { return strings.TrimPrefix(u, "https://mac.tail1.ts.net") }
 	host := reqOpt{host: "mac.tail1.ts.net", origin: "-", noCSRF: true}
 
-	if w := e.do("GET", pathOf(allow), nil, host); w.Code == 200 {
+	if w := e.do("GET", pathOf(deny), nil, host); w.Code == 200 {
 		t.Fatal("GET must not spend a token")
 	}
-	w := e.do("POST", pathOf(allow), nil, host)
+	w := e.do("POST", pathOf(deny), nil, host)
 	if w.Code != 200 {
 		t.Fatalf("action: %d %s", w.Code, w.Body)
 	}
-	if ds := e.fc.Decisions(); len(ds) != 1 || ds[0].By != "ntfy" || ds[0].Behavior != api.BehaviorAllow {
+	if ds := e.fc.Decisions(); len(ds) != 1 || ds[0].By != "ntfy" || ds[0].Behavior != api.BehaviorDeny {
 		t.Fatalf("decisions = %+v", ds)
 	}
-	if w := e.do("POST", pathOf(allow), nil, host); w.Code != 410 {
+	if w := e.do("POST", pathOf(deny), nil, host); w.Code != 410 {
 		t.Fatalf("reuse: %d", w.Code)
 	}
-	if w := e.do("POST", pathOf(deny), nil, host); w.Code != 410 {
+	if w := e.do("POST", pathOf(other), nil, host); w.Code != 410 {
 		t.Fatalf("sibling token after use: %d", w.Code)
 	}
 	if w := e.do("POST", "/api/actions/short", nil, host); w.Code != 404 {
@@ -984,7 +988,7 @@ func TestActionTokens(t *testing.T) {
 
 	// Tokens expire with their request.
 	e.openRequest("r_action0002")
-	late := e.srv.ActionURL("r_action0002", api.BehaviorDeny)
+	late := e.srv.DenyURL("r_action0002")
 	e.clock.Add(9*time.Minute + time.Second)
 	if w := e.do("POST", pathOf(late), nil, host); w.Code != 410 {
 		t.Fatalf("expired token: %d", w.Code)
@@ -992,8 +996,8 @@ func TestActionTokens(t *testing.T) {
 	// A token for a request answered elsewhere reports 409.
 	e.clock.Add(-(9*time.Minute + time.Second))
 	e.openRequest("r_action0003")
-	u := e.srv.ActionURL("r_action0003", api.BehaviorAllow)
-	_, _ = e.fc.Decide(context.Background(), api.Decision{RequestID: "r_action0003", Behavior: api.BehaviorDeny, By: "cli"})
+	u := e.srv.DenyURL("r_action0003")
+	_, _ = e.fc.Decide(context.Background(), api.Decision{RequestID: "r_action0003", Behavior: api.BehaviorAllow, By: "cli"})
 	if w := e.do("POST", pathOf(u), nil, host); w.Code != 409 {
 		t.Fatalf("answered elsewhere: %d", w.Code)
 	}
@@ -1113,7 +1117,7 @@ func TestPushDeliveryAndCleanup(t *testing.T) {
 	}
 	for _, h := range hits {
 		if !strings.HasPrefix(h.headers.Get("Authorization"), "vapid t=") || h.headers.Get("Content-Encoding") != "aes128gcm" ||
-			h.headers.Get("Urgency") != "high" || h.headers.Get("Topic") != "r_push000001" || h.headers.Get("TTL") == "0" || h.size == 0 {
+			h.headers.Get("Urgency") != "high" || h.headers.Get("Topic") != "req-r_push000001" || h.headers.Get("TTL") == "0" || h.size == 0 {
 			t.Errorf("push request %s: %v", h.path, h.headers)
 		}
 	}
@@ -1242,4 +1246,117 @@ func TestCodesAndNames(t *testing.T) {
 
 func notifyRequest(r api.Request) core.Notification {
 	return core.Notification{Kind: core.NotifyRequest, Title: "Claude Code · pilothouse", Body: "Wants to run `git push origin main`", Request: &r, Remote: true}
+}
+
+// W5: the stream carries a real `event: ping` (with data, so EventSource
+// dispatches it and the app's watchdog sees it), keeping the `: ping`
+// comment for older readers.
+func TestSSEPingEvent(t *testing.T) {
+	e := newEnv(t, func(d *Deps) { d.PingEvery = 50 * time.Millisecond })
+	ts := e.live(t)
+	_, pub := genKey(t)
+	ck, _ := e.pair(pub)
+	c := openSSE(t, ts, ck, fmt.Sprintf("?after=%d", e.fc.Seq()), nil)
+	if ev, data := c.next(t); ev != "ping" || data != "{}" {
+		t.Fatalf("got %q %q, want ping {}", ev, data)
+	}
+
+	// Raw framing: comment line plus event in one block.
+	req, _ := http.NewRequest("GET", ts.URL+"/api/events", nil)
+	req.Header.Set("Cookie", cookieName+"="+ck)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var raw strings.Builder
+	buf := make([]byte, 512)
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(raw.String(), "data: {}\n\n") && time.Now().Before(deadline) {
+		n, err := resp.Body.Read(buf)
+		raw.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	if !strings.Contains(raw.String(), ": ping\nevent: ping\ndata: {}\n\n") {
+		t.Fatalf("raw stream %q lacks the ping block", raw.String())
+	}
+}
+
+// W4: /api/me reports the same machine name as the daemon (config
+// `machine`, then $PILOTHOUSE_MACHINE), not the raw host name.
+func TestMeMachineName(t *testing.T) {
+	t.Setenv("PILOTHOUSE_MACHINE", "env-box")
+	e := newEnv(t)
+	_, pub := genKey(t)
+	ck, _ := e.pair(pub)
+	machine := func() string {
+		w := e.do("GET", "/api/me", nil, reqOpt{cookie: ck})
+		var m struct {
+			Machine string `json:"machine"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+			t.Fatalf("me: %d %s", w.Code, w.Body)
+		}
+		return m.Machine
+	}
+	if got := machine(); got != "env-box" {
+		t.Fatalf("machine = %q, want env-box ($PILOTHOUSE_MACHINE)", got)
+	}
+	e.cfg.Machine = "cfg-box"
+	if got := machine(); got != "cfg-box" {
+		t.Fatalf("machine = %q, want cfg-box (config wins)", got)
+	}
+}
+
+// W1: the native replaceChildren/append render null/undefined children as
+// the text "null"; the app must go through dom.js fill()/add(), which skip
+// them. Only dom.js itself may call the native methods.
+func TestStaticJSUsesNullSafeDOMHelpers(t *testing.T) {
+	var bad []string
+	err := fs.WalkDir(staticFS, "static/js", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".js") || p == "static/js/dom.js" {
+			return err
+		}
+		b, err := staticFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if strings.Contains(line, ".replaceChildren(") || strings.Contains(line, ".append(") {
+				bad = append(bad, fmt.Sprintf("%s:%d: %s", p, i+1, strings.TrimSpace(line)))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("use fill()/add() from dom.js instead of native DOM insertion:\n%s", strings.Join(bad, "\n"))
+	}
+}
+
+// The pair screen scans QR codes in the app, so the page may use the
+// camera; nothing else may.
+func TestPermissionsPolicyAllowsOnlyCamera(t *testing.T) {
+	e := newEnv(t)
+	pp := e.do("GET", "/pair", nil, reqOpt{}).Header().Get("Permissions-Policy")
+	if !strings.Contains(pp, "camera=(self)") || !strings.Contains(pp, "microphone=()") || !strings.Contains(pp, "geolocation=()") {
+		t.Fatalf("Permissions-Policy = %q", pp)
+	}
+}
+
+// A daemon whose web app didn't start refuses to hand out codes: nothing
+// could redeem them, and the port may belong to another Pilothouse.
+func TestNoCodesWithoutWebApp(t *testing.T) {
+	e := newEnv(t)
+	e.srv.SetWebDown("127.0.0.1:7517")
+	for _, p := range []string{"/v1/pair", "/v1/login-link"} {
+		w := e.localDo("POST", p)
+		if w.Code != http.StatusServiceUnavailable || errCode(t, w) != "web_down" || !strings.Contains(w.Body.String(), "127.0.0.1:7517 is already in use") {
+			t.Errorf("%s: %d %s", p, w.Code, w.Body)
+		}
+	}
 }

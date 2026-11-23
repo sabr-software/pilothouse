@@ -14,14 +14,15 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/client"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/client"
 )
 
 // Backend is the subset of *client.Client the inbox uses.
@@ -33,6 +34,10 @@ type Backend interface {
 	SetPresence(ctx context.Context, m api.PresenceMode) (api.Presence, error)
 	Explain(ctx context.Context, id string) (api.Explain, error)
 	MarkSeen(ctx context.Context, id string) error
+	// 0.2: replies and activity answer 501 "unsupported" until the daemon
+	// (or the session's agent) can do them; the inbox degrades quietly.
+	Reply(ctx context.Context, sessionID string, r api.Reply) (api.ReplyResult, error)
+	Activity(ctx context.Context, sessionID string, q api.ActivityQuery) (api.Activity, error)
 }
 
 // Options configures the inbox.
@@ -64,6 +69,11 @@ const (
 	modeDeny
 	modeHelp
 	modeExplain
+	modeQuestion // answer panel of a held question (ask.go)
+	modePlan     // plan view
+	modeReply    // reply box
+	modeChanges  // plan feedback input
+	modeOther    // own-words answer input
 )
 
 type flashKind int
@@ -142,6 +152,13 @@ type Model struct {
 	explainErr    error
 	flash         flash
 	pending       map[string]bool
+	hold          selectionHold
+	// questions, plans, replies, activity (ask.go)
+	ask         askState
+	replyID     string
+	decideTexts map[string]string // flash text of a pending decision, by request id
+	activity    map[string]activity
+	activityOff time.Time // activity unsupported until then
 }
 
 // New returns an inbox model.
@@ -160,13 +177,15 @@ func New(opts Options) *Model {
 	ti.CharLimit = 500
 	ti.Prompt = ""
 	m := &Model{
-		opts:     opts,
-		st:       newStyles(opts.Renderer),
-		sessions: map[string]api.Session{},
-		requests: map[string]api.Request{},
-		pending:  map[string]bool{},
-		input:    ti,
-		now:      opts.Now(),
+		opts:        opts,
+		st:          newStyles(opts.Renderer),
+		sessions:    map[string]api.Session{},
+		requests:    map[string]api.Request{},
+		pending:     map[string]bool{},
+		input:       ti,
+		activity:    map[string]activity{},
+		decideTexts: map[string]string{},
+		now:         opts.Now(),
 	}
 	return m
 }
@@ -333,7 +352,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.flash = flash{}
 		}
 		m.pruneExited()
-		return m, tick()
+		return m, tea.Batch(tick(), m.selectedActivity())
 
 	case snapshotMsg:
 		return m, m.onSnapshot(msg)
@@ -344,7 +363,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.apply(msg.ev)
 		m.rebuild()
-		return m, m.relisten()
+		m.checkAskGone()
+		cmd := m.relisten()
+		// A session update for the one on screen refreshes its activity.
+		if s := m.selectedSession(); s != nil && msg.ev.SessionID == s.ID && msg.ev.Type == api.EventSessionUpdated &&
+			m.opts.Now().Sub(m.activity[s.ID].at) > activityOnEvent {
+			cmd = tea.Batch(cmd, m.fetchActivity(s.ID, true))
+		}
+		return m, cmd
 
 	case streamEndMsg:
 		if msg.gen != m.gen {
@@ -364,6 +390,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case decideMsg:
 		return m, m.onDecided(msg)
+
+	case replyMsg:
+		return m, m.onReplied(msg)
+
+	case activityMsg:
+		m.onActivity(msg)
+		return m, nil
 
 	case requestMsg:
 		if msg.err == nil {
@@ -402,7 +435,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		return m.onKey(msg)
 	}
-	if m.mode == modeDeny {
+	if m.typing() {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
@@ -524,6 +557,57 @@ func (m *Model) pruneExited() {
 	}
 }
 
+// selectionHold is set when the selected item left on its own (answered
+// on another device, expired, exited) and the cursor now rests on a row
+// the person didn't choose. A key already on its way was meant for the
+// old row, so keys that act on the selection are ignored until the new
+// one has been drawn and has stayed on screen for selectionSettle.
+type selectionHold struct {
+	on    bool
+	shown time.Time // when the new selection was first drawn; zero: not yet
+}
+
+// selectionSettle is how long a selection the person didn't choose must
+// have been on screen before a key may act on it.
+const selectionSettle = time.Second
+
+// held reports whether a key that acts on the selected row must be
+// ignored. Every ignored key restarts the wait, so a held-down key or a
+// burst of them can't run past it.
+func (m *Model) held() bool {
+	if !m.hold.on {
+		return false
+	}
+	now := m.opts.Now()
+	if !m.hold.shown.IsZero() && now.Sub(m.hold.shown) >= selectionSettle {
+		m.hold = selectionHold{}
+		return false
+	}
+	if !m.hold.shown.IsZero() {
+		m.hold.shown = now
+	}
+	m.setFlash(flashWarn, "Ignored: the selection moved when the item you were on closed. Check the highlighted row, then press again")
+	return true
+}
+
+// actsOnSelection reports whether a list key does something to the
+// selected row (answer, open, attach, reply) rather than move or look.
+func actsOnSelection(key string) bool {
+	switch key {
+	case "y", "a", "n", "r", "enter":
+		return true
+	}
+	return len(key) == 1 && key[0] >= '1' && key[0] <= '9'
+}
+
+// rebuildOwn rebuilds after the person's own answer: they closed the
+// selected row themselves, so moving on to the next one is not held.
+func (m *Model) rebuildOwn() {
+	h := m.hold
+	m.rebuild()
+	m.hold = h
+}
+
 // rebuild recomputes the rows and keeps the selection on the same item.
 func (m *Model) rebuild() {
 	held := map[string]bool{} // sessions represented by a request row
@@ -596,7 +680,8 @@ func (m *Model) rebuild() {
 		m.counts[r.section]++
 	}
 	// Restore the selection by key; if the item left (answered, exited
-	// elsewhere), stay at the same position so the next item is selected.
+	// elsewhere), stay at the same position so the next item is selected,
+	// and hold it: see selectionHold.
 	found := false
 	for i, r := range rows {
 		if r.key == m.selKey {
@@ -607,10 +692,14 @@ func (m *Model) rebuild() {
 	if !found {
 		m.cursor = min(m.cursor, len(rows)-1)
 		m.cursor = max(m.cursor, 0)
+		lost := m.selKey != ""
 		if len(rows) > 0 {
 			m.selKey = rows[m.cursor].key
 		} else {
 			m.selKey = ""
+		}
+		if lost && m.selKey != "" {
+			m.hold = selectionHold{on: true}
 		}
 	}
 	m.clampScroll()
@@ -666,7 +755,8 @@ func (m *Model) selectedSession() *api.Session {
 }
 
 func (m *Model) setFlash(k flashKind, text string) {
-	m.flash = flash{text: text, kind: k, until: m.opts.Now().Add(6 * time.Second)}
+	// A flash quotes commands, answers and errors from the daemon.
+	m.flash = flash{text: oneLine(text), kind: k, until: m.opts.Now().Add(6 * time.Second)}
 }
 
 func (m *Model) move(delta int) tea.Cmd {
@@ -677,7 +767,7 @@ func (m *Model) move(delta int) tea.Cmd {
 	m.selKey = m.rows[m.cursor].key
 	m.expanded = false
 	m.clampScroll()
-	return m.markSeen()
+	return tea.Batch(m.markSeen(), m.selectedActivity())
 }
 
 // markSeen clears the unseen dot of the session under the cursor: the
@@ -705,7 +795,7 @@ func (m *Model) markSeen() tea.Cmd {
 func (m *Model) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Keys typed faster than the terminal is read arrive as one message
 	// ("jj"); outside text entry each rune is its own command.
-	if k.Type == tea.KeyRunes && len(k.Runes) > 1 && !k.Paste && m.mode != modeDeny {
+	if k.Type == tea.KeyRunes && len(k.Runes) > 1 && !k.Paste && !m.typing() {
 		var cmds []tea.Cmd
 		for _, r := range k.Runes {
 			_, cmd := m.onKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}, Alt: k.Alt})
@@ -718,23 +808,12 @@ func (m *Model) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	switch m.mode {
-	case modeDeny:
-		switch k.Type {
-		case tea.KeyEsc:
-			m.mode = modeList
-			m.input.Blur()
-			m.setFlash(flashInfo, "Deny cancelled")
-			return m, nil
-		case tea.KeyEnter:
-			id := m.denyID
-			msg := m.input.Value()
-			m.mode = modeList
-			m.input.Blur()
-			return m, m.decide(id, api.DecideBody{Behavior: api.BehaviorDeny, Message: msg}, "Denied")
-		}
-		var cmd tea.Cmd
-		m.input, cmd = m.input.Update(k)
-		return m, cmd
+	case modeDeny, modeReply, modeChanges, modeOther:
+		return m.onInputKey(k)
+	case modeQuestion:
+		return m.onQuestionKey(k)
+	case modePlan:
+		return m.onPlanKey(k)
 	case modeHelp, modeExplain:
 		switch k.String() {
 		case "q":
@@ -747,6 +826,9 @@ func (m *Model) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if actsOnSelection(k.String()) && m.held() {
+		return m, nil
+	}
 	switch k.String() {
 	case "q":
 		m.stopStream()
@@ -767,6 +849,8 @@ func (m *Model) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeHelp
 		return m, nil
 	case "r":
+		return m, m.startReply()
+	case "R", "ctrl+r":
 		m.setFlash(flashInfo, "Refreshing…")
 		return m, m.loadSnapshot()
 	case "p":
@@ -784,6 +868,11 @@ func (m *Model) onKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.expanded = false
 		return m, nil
+	}
+	if d, err := strconv.Atoi(k.String()); err == nil && d >= 1 && d <= 9 {
+		if r := m.selected(); r != nil && r.req != nil && r.req.Checkpoint == api.CheckpointQuestion {
+			return m, m.openAsk(r.req, d)
+		}
 	}
 	return m, nil
 }
@@ -827,10 +916,29 @@ func (m *Model) answer(b api.Behavior, scope api.Scope) tea.Cmd {
 		m.setFlash(flashWarn, why)
 		return nil
 	}
+	switch req.Checkpoint {
+	case api.CheckpointQuestion:
+		if b == api.BehaviorAllow {
+			m.setFlash(flashWarn, "Pick an answer: enter opens the question (or press its number)")
+			return nil
+		}
+	case api.CheckpointPlan:
+		switch {
+		case b == api.BehaviorDeny:
+			m.ask = askState{id: req.ID, fromList: true}
+			return m.startChanges()
+		case scope == api.ScopeSession:
+			m.setFlash(flashWarn, "A plan is approved once: y approves it (enter reads it first)")
+			return nil
+		}
+		return m.decideText(req.ID, api.DecideBody{Behavior: api.BehaviorAllow}, "✓ Approved the plan: "+planTitle(*req))
+	}
 	if b == api.BehaviorDeny {
 		m.mode = modeDeny
 		m.denyID = req.ID
 		m.input.Reset()
+		m.input.Placeholder = "reason shown to the agent (optional)"
+		m.input.CharLimit = 500
 		return m.input.Focus()
 	}
 	label := "Allowed once"
@@ -854,6 +962,18 @@ func (m *Model) decide(id string, body api.DecideBody, label string) tea.Cmd {
 
 func (m *Model) onDecided(msg decideMsg) tea.Cmd {
 	delete(m.pending, msg.id)
+	text := m.decideTexts[msg.id]
+	delete(m.decideTexts, msg.id)
+	if msg.err == nil && text != "" {
+		if msg.req.ID != "" {
+			m.upsertRequest(msg.req)
+		} else {
+			delete(m.requests, msg.id)
+		}
+		m.setFlash(flashOK, text)
+		m.rebuildOwn()
+		return nil
+	}
 	if msg.err == nil {
 		if msg.req.ID != "" {
 			m.upsertRequest(msg.req)
@@ -871,7 +991,7 @@ func (m *Model) onDecided(msg decideMsg) tea.Cmd {
 		} else {
 			m.setFlash(flashOK, "✓ "+msg.label+what)
 		}
-		m.rebuild()
+		m.rebuildOwn()
 		return nil
 	}
 	switch {
@@ -889,10 +1009,22 @@ func (m *Model) onDecided(msg decideMsg) tea.Cmd {
 		delete(m.requests, msg.id)
 		m.rebuild()
 		m.setFlash(flashWarn, "That request is gone (answered or expired)")
+	case client.IsCode(msg.err, "invalid"):
+		// The daemon says why the answer doesn't fit the question.
+		m.setFlash(flashErr, "Not sent: "+apiMessage(msg.err))
 	default:
 		m.setFlash(flashErr, describeErr(msg.err, "answer"))
 	}
 	return nil
+}
+
+// apiMessage is the daemon's own sentence for an API error.
+func apiMessage(err error) string {
+	var ae *client.APIError
+	if errors.As(err, &ae) && ae.Msg != "" {
+		return ae.Msg
+	}
+	return err.Error()
 }
 
 func (m *Model) findRequest(id string) (api.Request, bool) {
@@ -912,7 +1044,7 @@ func describeErr(err error, action string) string {
 	case errors.Is(err, client.ErrDaemonDown):
 		return "The daemon isn't running: start it with `pilothouse start`"
 	}
-	return "Couldn't " + action + ": " + err.Error()
+	return "Couldn't " + action + ": " + oneLine(err.Error())
 }
 
 func (m *Model) cyclePresence() tea.Cmd {
@@ -960,6 +1092,11 @@ func (m *Model) enter() tea.Cmd {
 	r := m.selected()
 	if r == nil {
 		return nil
+	}
+	if asks(r.req) && (r.req.Status == api.RequestOpen || r.req.Checkpoint == api.CheckpointPlan && !attachable(r.sess)) {
+		// A held question or plan opens here; a plan in the agent's own
+		// dialog can still be read here.
+		return m.openAsk(r.req, 0)
 	}
 	if attachable(r.sess) {
 		m.stopStream()

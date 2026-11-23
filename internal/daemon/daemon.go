@@ -17,25 +17,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 
-	"github.com/xasdta/pilothouse/internal/adapters"
-	"github.com/xasdta/pilothouse/internal/adapters/all"
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/config"
-	"github.com/xasdta/pilothouse/internal/core"
-	"github.com/xasdta/pilothouse/internal/notify"
-	"github.com/xasdta/pilothouse/internal/paths"
-	"github.com/xasdta/pilothouse/internal/policy"
-	"github.com/xasdta/pilothouse/internal/presence"
-	"github.com/xasdta/pilothouse/internal/proc"
-	"github.com/xasdta/pilothouse/internal/store"
-	"github.com/xasdta/pilothouse/internal/web"
+	"github.com/sabr-software/pilothouse/internal/adapters"
+	"github.com/sabr-software/pilothouse/internal/adapters/all"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/config"
+	"github.com/sabr-software/pilothouse/internal/core"
+	"github.com/sabr-software/pilothouse/internal/desktop"
+	"github.com/sabr-software/pilothouse/internal/notify"
+	"github.com/sabr-software/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/policy"
+	"github.com/sabr-software/pilothouse/internal/presence"
+	"github.com/sabr-software/pilothouse/internal/proc"
+	"github.com/sabr-software/pilothouse/internal/store"
+	"github.com/sabr-software/pilothouse/internal/task"
+	"github.com/sabr-software/pilothouse/internal/web"
 )
 
 // ErrAlreadyRunning is returned by Run when another daemon holds the lock.
@@ -46,6 +47,9 @@ type PolicyEngine interface {
 	Evaluate(in policy.Input) policy.Result
 	Status() api.PolicyStatus
 	Changed() bool
+	// Reload re-reads the policy files. A file that fails to parse keeps
+	// its last good rules (and reports the error in Status).
+	Reload() api.PolicyStatus
 }
 
 // Options configures Run. Every field is optional.
@@ -62,8 +66,11 @@ type Options struct {
 	PeerGuard PeerGuard
 	// Alive reports whether a PID exists; defaults to proc.Alive.
 	Alive func(pid int) bool
-	// LoadPolicy builds the policy engine; defaults to policy.Load with
-	// policy.DefaultOptions plus every adapter's protected paths.
+	// LoadPolicy builds the policy engine, once: the daemon keeps that
+	// engine for its lifetime and calls Reload on it when files change, so
+	// a broken edit never loses the last good rules. Defaults to
+	// policy.Load with policy.DefaultOptions plus every adapter's protected
+	// paths.
 	LoadPolicy func() PolicyEngine
 	// Notifier defaults to notify.New(cfg, webServer, log).
 	Notifier core.Notifier
@@ -74,8 +81,27 @@ type Options struct {
 	// PollInterval is the period of the presence, liveness and policy-reload
 	// loops. Zero means 2 s.
 	PollInterval time.Duration
+	// NotifyGrace is how long a held request stays quiet before anyone is
+	// notified (notifyHeld). Zero means 6 s; negative notifies at once.
+	NotifyGrace time.Duration
+	// HerdrNamesEvery is how often session names are read from herdr
+	// (syncHerdrNames). Zero means 10 s; negative turns it off.
+	HerdrNamesEvery time.Duration
 	// DisableUpdateCheck turns off the daily update check regardless of config.
 	DisableUpdateCheck bool
+	// TaskStarter starts the agent of a task begun from a device;
+	// defaults to task.SpawnStarter (a detached `pilothouse run` holder).
+	TaskStarter task.Starter
+	// Desktop opens sessions on this computer; nil builds one from the
+	// config (desktop.go).
+	Desktop *desktop.Opener
+
+	// afterPlan runs once a permission hook has chosen its route and
+	// before its request is stored (tests: the window in which the person
+	// can come back).
+	afterPlan func()
+	// keepAwake replaces the platform's sleep inhibitor (tests).
+	keepAwake *awakeRunner
 }
 
 // Daemon is a running daemon. It implements core.Core.
@@ -95,11 +121,19 @@ type Daemon struct {
 	waiters  *waiters
 	git      *gitCache
 	notifier core.Notifier
+	tg       *telegramManager // telegram.go
 	web      *web.Server
 	webURL   string
 	policy   atomic.Pointer[policyHolder]
 
-	pres presenceState
+	pres    presenceState
+	plugins pluginHub // command channels of plugin agents (plugin.go)
+	tasks   taskState // taskrun.go
+	desk    deskState // desktop.go
+
+	replies replyState // holders, terminal input, keep-awake (reply.go, terminal.go, keepawake.go)
+
+	compacted bool // the database was compacted at least once (prune loop only)
 
 	ctx  context.Context // cancelled when shutdown begins
 	stop context.CancelFunc
@@ -213,8 +247,10 @@ func (d *Daemon) run(parent context.Context) (err error) {
 	if err := d.initPresence(d.ctx); err != nil {
 		return err
 	}
-	d.reloadPolicy()
+	d.initPolicy()
 	d.initWeb()
+	d.watchClosedRequests() // withdraw.go
+	d.startTelegram()       // telegram.go
 
 	unixSrv, unixLn, err := d.listenUnix()
 	if err != nil {
@@ -228,6 +264,9 @@ func (d *Daemon) run(parent context.Context) (err error) {
 		go func() { serveErr <- serve(webSrv, webLn) }()
 	}
 	d.startLoops()
+	if webSrv != nil {
+		d.web.StartLinks(d.ctx) // machines linked to this one (pilothouse link)
+	}
 	d.log.Info("pilothouse daemon started", "socket", paths.Socket(), "web", d.webURL, "pid", os.Getpid())
 	if d.opts.OnReady != nil {
 		d.opts.OnReady(d)
@@ -322,13 +361,23 @@ func (d *Daemon) initWeb() {
 	} else {
 		d.web = ws
 	}
+	d.tg = newTelegramManager(d)
 	d.notifier = d.opts.Notifier
 	if d.notifier == nil {
 		var p notify.Pusher
 		if d.web != nil {
 			p = d.web
 		}
-		d.notifier = notify.New(d.cfg, p, d.log.With("component", "notify"))
+		// notify adds component=notify itself; Telegram lives in its own
+		// package, so the daemon adds its channel.
+		chans := []notify.Channel{telegramChannel{d.tg}}
+		if d.web != nil {
+			chans = append(chans, d.web.LinkChannel()) // to this machine's hub, if linked
+		}
+		d.notifier = notify.New(d.cfg, p, d.log, chans...)
+	}
+	if d.web != nil {
+		d.web.SetNotifier(d.notifier) // delivers what linked machines forward
 	}
 }
 
@@ -341,6 +390,7 @@ func (d *Daemon) listenWeb() (*http.Server, net.Listener) {
 	ln, err := net.Listen("tcp", d.cfg.Web.Addr)
 	if err != nil {
 		d.log.Error("web app disabled: cannot listen", "addr", d.cfg.Web.Addr, "err", err)
+		d.web.SetWebDown(d.cfg.Web.Addr)
 		return nil, nil
 	}
 	d.webURL = "http://" + ln.Addr().String()
@@ -380,19 +430,7 @@ func acquireLock(path string) (func(), error) {
 }
 
 // machineName is config `machine`, else $PILOTHOUSE_MACHINE, else the hostname.
-func machineName(cfg *config.Config) string {
-	if cfg != nil && strings.TrimSpace(cfg.Machine) != "" {
-		return strings.TrimSpace(cfg.Machine)
-	}
-	if m := strings.TrimSpace(os.Getenv("PILOTHOUSE_MACHINE")); m != "" {
-		return m
-	}
-	h, err := os.Hostname()
-	if err != nil || h == "" {
-		return "localhost"
-	}
-	return strings.TrimSuffix(h, ".local")
-}
+func machineName(cfg *config.Config) string { return config.MachineName(cfg) }
 
 // goBackground runs fn on a tracked goroutine so shutdown can wait for it.
 func (d *Daemon) goBackground(fn func()) {

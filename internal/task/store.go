@@ -7,9 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
-	"github.com/xasdta/pilothouse/internal/paths"
+	"github.com/sabr-software/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/paths"
 )
 
 // Tasks are recorded locally in paths.Home()/tasks.json, always, and
@@ -47,6 +48,9 @@ func loadTasks() ([]api.Task, error) {
 	return f.Tasks, nil
 }
 
+// syncFile is (*os.File).Sync, which tests replace to see what is synced.
+var syncFile = (*os.File).Sync
+
 // updateTasks applies fn to the task list under an exclusive lock, so
 // concurrent `pilothouse task` invocations don't lose each other's writes,
 // and saves atomically.
@@ -76,11 +80,36 @@ func updateTasks(fn func([]api.Task) ([]api.Task, error)) error {
 	if err != nil {
 		return err
 	}
+	return writeStore(append(b, '\n'))
+}
+
+// writeStore replaces the task file with b. The new content is synced
+// before it takes the name: a rename alone can survive a power cut that
+// the data did not, leaving an empty file where every task was.
+func writeStore(b []byte) error {
 	tmp := StorePath() + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, StorePath())
+	if _, err = f.Write(b); err == nil {
+		err = syncFile(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, StorePath()); err != nil {
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(StorePath())); err == nil {
+		_ = syncFile(d) // persist the rename; best effort on filesystems that refuse
+		d.Close()
+	}
+	return nil
 }
 
 // saveTask inserts or replaces one task.
@@ -107,4 +136,36 @@ func deleteTask(id string) error {
 		}
 		return out, nil
 	})
+}
+
+// Load returns every recorded task, oldest first.
+func Load() ([]api.Task, error) { return loadTasks() }
+
+// Save inserts or replaces one task in the local record.
+func Save(t api.Task) error { return saveTask(t) }
+
+// SetOpenStatus moves a task that is still open (running or review) to
+// status, under the store lock, so a status derived from the agent's
+// session never overwrites a task someone just finished. It returns the
+// task as stored and whether it changed; a task that is not open, or not
+// recorded here, is left alone.
+func SetOpenStatus(id string, status api.TaskStatus, now time.Time) (api.Task, bool, error) {
+	var (
+		out     api.Task
+		changed bool
+	)
+	err := updateTasks(func(ts []api.Task) ([]api.Task, error) {
+		for i := range ts {
+			if ts[i].ID != id {
+				continue
+			}
+			if (ts[i].Status == api.TaskRunning || ts[i].Status == api.TaskReview) && ts[i].Status != status {
+				ts[i].Status, ts[i].UpdatedAt = status, now
+				changed = true
+			}
+			out = ts[i]
+		}
+		return ts, nil
+	})
+	return out, changed, err
 }

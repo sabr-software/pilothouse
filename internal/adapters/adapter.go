@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // Proc is one process in the hook shim's ancestry.
@@ -31,7 +31,18 @@ type HookEnvelope struct {
 	Cwd                 string            `json:"cwd"`
 	TTY                 string            `json:"tty,omitempty"`
 	Env                 map[string]string `json:"env,omitempty"` // allow-listed: TERM_PROGRAM, TMUX, PILOTHOUSE_TASK_ID, ...
-	ReceivedAt          time.Time         `json:"received_at"`
+	// Messaging is where a person's follow-up prompt can be delivered to
+	// this session (Claude Code's CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN).
+	// The daemon keeps it in session_secrets only: never in events,
+	// evidence, explain output, logs or the API.
+	Messaging  *MessagingEndpoint `json:"messaging,omitempty"`
+	ReceivedAt time.Time          `json:"received_at"`
+}
+
+// MessagingEndpoint is an agent's own channel for messages into a session.
+type MessagingEndpoint struct {
+	Socket string `json:"socket"`
+	Token  string `json:"token"`
 }
 
 // HookKind is a vendor-neutral hook event.
@@ -68,6 +79,16 @@ type HookEvent struct {
 	NotificationType string          `json:"notification_type,omitempty"`
 	Summary          string          `json:"summary,omitempty"` // "Run: git push origin main"
 	PermissionMode   string          `json:"permission_mode,omitempty"`
+	// Questions and Plan are set when the tool asks a person something
+	// (Claude AskUserQuestion / ExitPlanMode, OpenCode question): the
+	// permission checkpoint then raises a question or plan request.
+	Questions []api.Question `json:"questions,omitempty"`
+	Plan      *api.Plan      `json:"plan,omitempty"`
+	// Hold routes a permission request to a person through Pilothouse even
+	// while they are at the desk: the agent has no dialog of its own to
+	// show for it (OpenCode, after a policy "ask" before a tool call). Such
+	// a request is never answered by a session grant.
+	Hold bool `json:"hold,omitempty"`
 }
 
 // HookOutcome is what the daemon decided for one hook call.
@@ -76,6 +97,14 @@ type HookOutcome struct {
 	Behavior api.Behavior // allow | deny | ask | ""
 	Message  string       // reason shown to the agent / user
 	Context  string       // optional extra context for the model (session_start, prompt_submit)
+	// Rule is the policy rule that decided (policy.Result.Rule), if any.
+	// Adapters whose agent cannot express a decision use it to pick the
+	// fallback: Codex turns a pre_tool "ask" into a deny, worded
+	// differently for the built-in self-protection rule.
+	Rule string
+	// Answers answers a question request (Question.Key() → answer); the
+	// adapter turns them into the agent's own answer format.
+	Answers map[string]string
 }
 
 // HookResponse is how the shim answers the agent: print Stdout, print
@@ -123,6 +152,17 @@ type HookStatus struct {
 	Events    []string `json:"events"`  // vendor events wired to pilothouse
 	Path      string   `json:"path"`
 	Problems  []string `json:"problems,omitempty"`
+}
+
+// Suggester is an optional Adapter extension: a change to the agent's own
+// settings that `pilothouse setup` offers after the hooks, showing the
+// diff and applying it only with the person's consent (OpenCode: ask
+// before shell commands and edits, which it otherwise allows).
+type Suggester interface {
+	// Suggest plans the change (opts.DryRun) or applies it, backing the
+	// file up first. A Change with Changed false means nothing to suggest.
+	// Question is what setup asks, Why one sentence on the reason.
+	Suggest(opts InstallOptions) (ch Change, question, why string, err error)
 }
 
 // Adapter is one coding agent.

@@ -15,9 +15,11 @@ const ProtocolVersion = 1
 type AgentKind string
 
 const (
-	AgentClaude  AgentKind = "claude"
-	AgentCodex   AgentKind = "codex"
-	AgentGeneric AgentKind = "generic" // anything run under `pilothouse run` without an adapter
+	AgentClaude   AgentKind = "claude"
+	AgentCodex    AgentKind = "codex"
+	AgentOpenCode AgentKind = "opencode"
+	AgentGrok     AgentKind = "grok"
+	AgentGeneric  AgentKind = "generic" // anything run under `pilothouse run` without an adapter
 )
 
 // Mode is how Pilothouse is attached to a session.
@@ -63,11 +65,17 @@ const (
 
 // Session is one running (or finished) agent conversation.
 type Session struct {
-	ID             string     `json:"id"`
-	Agent          AgentKind  `json:"agent"`
-	Mode           Mode       `json:"mode"`
-	Machine        string     `json:"machine"`
-	Title          string     `json:"title"` // repo/dir name or --name
+	ID      string    `json:"id"`
+	Agent   AgentKind `json:"agent"`
+	Mode    Mode      `json:"mode"`
+	Machine string    `json:"machine"`
+	Title   string    `json:"title"` // repo/dir name or --name
+	// Background marks a run with no one at a terminal: a print-mode or
+	// exec run (claude -p, codex exec, opencode run), or one started by a
+	// scheduler. LaunchedBy says what started it, in a few words:
+	// "relay-bridge.sh, from launchd job com.relay.evening".
+	Background     bool       `json:"background,omitempty"`
+	LaunchedBy     string     `json:"launched_by,omitempty"`
 	Cwd            string     `json:"cwd"`
 	RepoRoot       string     `json:"repo_root,omitempty"`
 	Branch         string     `json:"branch,omitempty"`
@@ -86,6 +94,12 @@ type Session struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 	ExitedAt       *time.Time `json:"exited_at,omitempty"`
 	ExitCode       *int       `json:"exit_code,omitempty"`
+	// Caps says what a person can do with this session beyond answering
+	// its requests (reply, interrupt, watch the terminal, read activity).
+	Caps SessionCaps `json:"caps"`
+	// Usage is the latest token/cost estimate from the agent's transcript;
+	// nil until the activity reader has seen one.
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 // Checkpoint is where in the agent's flow a request was raised.
@@ -94,7 +108,8 @@ type Checkpoint string
 const (
 	CheckpointPreTool    Checkpoint = "pre_tool"   // before every tool call: policy only
 	CheckpointPermission Checkpoint = "permission" // agent wants a person to approve
-	CheckpointQuestion   Checkpoint = "question"   // agent asked a free-form question
+	CheckpointQuestion   Checkpoint = "question"   // agent asked a question (see Request.Questions)
+	CheckpointPlan       Checkpoint = "plan"       // agent wants a plan approved (see Request.Plan)
 )
 
 // RequestStatus is the lifecycle of a Request.
@@ -144,10 +159,18 @@ type Request struct {
 	Status     RequestStatus   `json:"status"`
 	Route      Route           `json:"route,omitempty"`
 	PolicyRule string          `json:"policy_rule,omitempty"` // rule that matched, if any
-	Decision   *Decision       `json:"decision,omitempty"`
-	CreatedAt  time.Time       `json:"created_at"`
-	ExpiresAt  time.Time       `json:"expires_at"`
-	ClosedAt   *time.Time      `json:"closed_at,omitempty"`
+	Questions  []Question      `json:"questions,omitempty"`   // checkpoint question
+	Plan       *Plan           `json:"plan,omitempty"`        // checkpoint plan
+	Risk       []RiskLabel     `json:"risk,omitempty"`        // most severe first
+	// GrantCovers says what "allow for this session" would cover, in a few
+	// words each: "git status", "reading files in this folder", "every Edit call".
+	GrantCovers []string   `json:"grant_covers,omitempty"`
+	Preview     *Preview   `json:"preview,omitempty"` // file changes the tool call would make
+	Context     string     `json:"context,omitempty"` // the agent's last words before asking, trimmed
+	Decision    *Decision  `json:"decision,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   time.Time  `json:"expires_at"`
+	ClosedAt    *time.Time `json:"closed_at,omitempty"`
 }
 
 // Behavior is the outcome of a decision.
@@ -169,12 +192,16 @@ const (
 
 // Decision answers a Request. The first decision wins (compare-and-set).
 type Decision struct {
-	RequestID string    `json:"request_id"`
-	Behavior  Behavior  `json:"behavior"`
-	Scope     Scope     `json:"scope,omitempty"`
-	Message   string    `json:"message,omitempty"` // shown to the agent on deny
-	By        string    `json:"by"`                // "policy:<rule>", "grant:<id>", "cli", "tui", "device:<id>"
-	At        time.Time `json:"at"`
+	RequestID string   `json:"request_id"`
+	Behavior  Behavior `json:"behavior"`
+	Scope     Scope    `json:"scope,omitempty"`
+	Message   string   `json:"message,omitempty"` // shown to the agent on deny; plan feedback
+	// Answers answers a question request: Question.Key() → answer. A
+	// multi-select answer is the chosen labels joined with ", ". Free text
+	// is allowed when the question allows "other".
+	Answers map[string]string `json:"answers,omitempty"`
+	By      string            `json:"by"` // "policy:<rule>", "grant:<id>", "cli", "tui", "device:<id>", "telegram:<chat>"
+	At      time.Time         `json:"at"`
 }
 
 // EventType names an entry in the append-only event log.
@@ -190,7 +217,10 @@ const (
 	EventPresenceChanged EventType = "presence.changed"
 	EventDeviceChanged   EventType = "device.changed"
 	EventTaskUpdated     EventType = "task.updated"
-	EventHook            EventType = "hook" // raw normalized hook, kept for `pilothouse explain`
+	EventSessionReply    EventType = "session.reply"   // a person sent a follow-up prompt or interrupt (Data: ReplyRecord)
+	EventPolicyChanged   EventType = "policy.changed"  // rules were added, removed, enabled or disabled (Data: RuleChange)
+	EventHook            EventType = "hook"            // raw normalized hook, kept for `pilothouse explain`
+	EventMachineChanged  EventType = "machine.changed" // a linked machine came online, went offline or was linked or removed (Data: MachineInfo)
 )
 
 // Event is one entry in the append-only log. Seq is strictly increasing.
@@ -239,6 +269,9 @@ type Snapshot struct {
 	Requests []Request `json:"requests"` // open requests plus the last 50 closed
 	Presence Presence  `json:"presence"`
 	Tasks    []Task    `json:"tasks,omitempty"`
+	// Machines lists this machine and the machines linked to it, when any
+	// are (see `pilothouse link`). Sessions carry their machine's name.
+	Machines []MachineInfo `json:"machines,omitempty"`
 }
 
 // StreamControl is sent on the event stream instead of an Event when the
@@ -249,13 +282,17 @@ type StreamControl struct {
 
 // Device is a paired phone or browser.
 type Device struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	PublicKey  string     `json:"public_key"` // base64url SPKI, ECDSA P-256
-	PushOK     bool       `json:"push_ok"`    // has a Web Push subscription
-	CreatedAt  time.Time  `json:"created_at"`
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	PublicKey string `json:"public_key"` // base64url SPKI, ECDSA P-256
+	// Fingerprint is a short form of PublicKey for comparing by eye, as
+	// `pilothouse link trust` shows it on linked machines.
+	Fingerprint string     `json:"fingerprint,omitempty"`
+	PushOK      bool       `json:"push_ok"` // has a Web Push subscription
+	Passkey     bool       `json:"passkey"` // has a passkey that can restore its signing key
+	CreatedAt   time.Time  `json:"created_at"`
+	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
+	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
 }
 
 // TaskStatus is the lifecycle of an orchestrated task.
@@ -266,6 +303,9 @@ const (
 	TaskReview  TaskStatus = "review" // agent finished; diff waiting for a person
 	TaskDone    TaskStatus = "done"
 	TaskAbandon TaskStatus = "abandoned"
+	// TaskFailed: the agent never started (setup failed, or the agent
+	// could not be launched). The worktree is kept for a look; discard it.
+	TaskFailed TaskStatus = "failed"
 )
 
 // Task is a prompt run by an agent in its own git worktree.
@@ -282,6 +322,16 @@ type Task struct {
 	Status    TaskStatus `json:"status"`
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
+	// By is who started the task, like Decision.By ("device:<id>", "cli").
+	By string `json:"by,omitempty"`
+	// PRURL is the pull request opened when the task shipped.
+	PRURL string `json:"pr_url,omitempty"`
+	// Setup is what .pilothouse/task.yaml did; nil when the repo has none.
+	Setup *TaskSetup `json:"setup,omitempty"`
+	// Note is one person-readable sentence about the last thing that
+	// happened: why the task failed, that setup was skipped, where a
+	// shipped branch went.
+	Note string `json:"note,omitempty"`
 }
 
 // Grant is an "allow for this session" answer, applied at pre_tool.

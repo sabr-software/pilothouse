@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/xasdta/pilothouse/internal/wrap"
+	"github.com/sabr-software/pilothouse/internal/wrap"
 )
 
 // TestCLIEndToEnd drives `pilothouse task …` through the real binary: the
@@ -56,7 +56,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	if id == nil || !strings.Contains(out, "pilothouse attach s_") {
 		t.Fatalf("task new output:\n%s", out)
 	}
-	wt := filepath.Join(os.Getenv("PILOTHOUSE_HOME"), "worktrees", "my-repo", "document-the-api")
+	wt := filepath.Join(os.Getenv("PILOTHOUSE_USER_HOME"), ".pilothouse-worktrees", "my-repo", "document-the-api")
 
 	// The agent commits and exits; the task becomes ready for review.
 	deadline := time.Now().Add(15 * time.Second)
@@ -70,7 +70,8 @@ func TestCLIEndToEnd(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if !strings.Contains(out, id[1]) || !strings.Contains(out, wt) {
+	if !strings.Contains(out, id[1]) || !strings.Contains(out, wt) || !regexp.MustCompile(`(?m)^ID +TASK +STATUS +BY +SESSION`).MatchString(out) ||
+		!regexp.MustCompile(`review +cli +s_`).MatchString(out) {
 		t.Fatalf("task ls:\n%s", out)
 	}
 	if out = mustRun("task", "diff", "document-the-api", "--stat"); !strings.Contains(out, "README.md") {

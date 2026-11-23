@@ -1,9 +1,19 @@
-import { h, icon, ago, repoName, stateLabel, agentInitials, agentClass, agentName } from '../dom.js';
-import { link } from '../ui.js';
+// Shared list pieces.
+//
+// Exported API (stable; workstream I uses avatar, section, sessionLine):
+//   section(title, count, content, cls?, end?) → <section> with an uppercase head
+//   avatar(session) → agent initials with a state dot
+//   sessionLine(session) → one line describing what it does now
+//   sessionRow(session) → a link row to /s/:id (data-nav for j/k)
 
-export function section(title, count, content, cls = '') {
+import { h, icon, ago, repoName, stateLabel, agentInitials, agentClass, agentName, money } from '../dom.js';
+import { link } from '../ui.js';
+import { store, multiMachine, machineInfo } from '../api.js';
+
+export function section(title, count, content, cls = '', end = null) {
   return h('section', { class: 'section' },
-    h('h2', { class: 'section-head ' + cls }, title, count ? h('span', { class: 'count' }, String(count)) : null),
+    h('h2', { class: 'section-head ' + cls }, title, count ? h('span', { class: 'count' }, String(count)) : null,
+      end ? h('span', { class: 'end' }, end) : null),
     content);
 }
 
@@ -16,13 +26,16 @@ export function avatar(s) {
 export function sessionLine(s) {
   if (s.state_detail) return s.state_detail;
   if (s.state === 'waiting' && s.last_message) return s.last_message;
-  if (s.state === 'exited') return s.exit_code ? `Exited with code ${s.exit_code}` : 'Session ended';
+  if (s.state === 'exited') return s.exit_code ? `Exited with code ${s.exit_code}` : (s.last_message || 'Session ended');
   return stateLabel(s);
 }
 
 export function sessionRow(s) {
-  return link('/s/' + s.id, { class: 'row', 'aria-label': `${agentName(s.agent)} in ${repoName(s)}: ${stateLabel(s)}` },
+  // No aria-label: the name comes from the visible text (WCAG 2.5.3), with
+  // the agent and state (shown only as colour/initials) for screen readers.
+  return link('/s/' + s.id, { class: 'row', 'data-nav': '', 'data-session': s.id },
     avatar(s),
+    h('span', { class: 'sr-only' }, `${agentName(s.agent)}, ${stateLabel(s)}: `),
     h('span', { class: 'row-main' },
       h('span', { class: 'row-title' },
         h('span', { class: 't' }, repoName(s)),
@@ -30,6 +43,24 @@ export function sessionRow(s) {
       h('span', { class: 'row-sub' }, sessionLine(s))),
     h('span', { class: 'row-end' },
       h('time', { datetime: s.updated_at }, ago(s.updated_at)),
-      s.unseen ? h('span', { class: 'unseen', title: 'New since you last looked' }) : null),
+      s.unseen ? h('span', { class: 'unseen', title: 'New since you last looked' }, h('span', { class: 'sr-only' }, 'New')) : null,
+      !s.unseen && s.usage && s.usage.cost_usd >= 0.01 ? h('span', { title: 'Estimated cost so far' }, money(s.usage.cost_usd)) : null),
     icon('chev', 'sm', 'chev'));
+}
+
+/**
+ * A small machine label for a session on another machine, when several
+ * are in view (this machine's sessions stay unlabelled).
+ */
+export function machineTag(s, hideIf = '') {
+  const bg = bgTag(s);
+  if (!multiMachine() || !s || !s.machine || s.machine === hideIf || s.machine === store.machine) return bg;
+  const m = machineInfo(s.machine);
+  return [h('span', { class: 'mtag' + (m && !m.online ? ' off' : ''), title: m && !m.online ? `${s.machine} is offline` : `On ${s.machine}` }, s.machine), bg];
+}
+
+/** "background" on a run no one watches at a terminal (claude -p from a script or a launchd job). */
+export function bgTag(s) {
+  if (!s || !s.background) return null;
+  return h('span', { class: 'mtag bg', title: 'Background run, no terminal' + (s.launched_by ? ` — started by ${s.launched_by}` : '') }, 'background');
 }
