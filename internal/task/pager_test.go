@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xasdta/pilothouse/internal/api"
+	"github.com/sabr-software/pilothouse/internal/api"
 )
 
 // ansiColor matches the SGR sequences git emits for --color=always.
