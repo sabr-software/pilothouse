@@ -174,6 +174,8 @@ type spAnalyzer struct {
 	// brace list rather than a path written out; unchecked when that
 	// pattern stands for more names than were looked at.
 	pattern, unchecked bool
+	// saved: the lines being read are from a file the call only saves.
+	saved bool
 }
 
 const maxShellDepth = 8
@@ -181,6 +183,9 @@ const maxShellDepth = 8
 func (a *spAnalyzer) hit(format string, args ...any) {
 	if a.reason == "" {
 		a.reason = fmt.Sprintf(format, args...)
+		if a.saved {
+			a.reason = "saves text with a line that " + a.reason
+		}
 	}
 }
 
@@ -219,15 +224,38 @@ func (a *spAnalyzer) analyze(s, cwd string, depth int) {
 	if depth > maxShellDepth || a.reason != "" {
 		return
 	}
-	p := parseShell(s)
-	for i := range p.cmds {
-		a.command(&p.cmds[i], &cwd, depth)
-		if a.reason != "" {
-			return
+	code, texts, subs := savedDocs(s)
+	// First as the shell reads it, with here-document bodies set aside, so
+	// that a quote in a body can't hide the commands after it. Then with
+	// the bodies read as commands too, which finds what they may run.
+	readings := []shParse{parseShellDocs(code)}
+	if strings.Contains(code, "<<") {
+		readings = append(readings, parseShell(code))
+	}
+	start, vars, end := cwd, maps.Clone(a.vars), cwd
+	for r, p := range readings {
+		dir := start
+		if r > 0 {
+			a.vars = maps.Clone(vars)
+		}
+		for i := range p.cmds {
+			a.command(&p.cmds[i], &dir, depth)
+			if a.reason != "" {
+				return
+			}
+		}
+		end = dir
+		subs = append(subs, p.subs...)
+	}
+	seen := map[string]bool{} // both readings find most substitutions
+	for _, sub := range subs {
+		if !seen[sub] {
+			seen[sub] = true
+			a.analyze(sub, end, depth+1)
 		}
 	}
-	for _, sub := range p.subs {
-		a.analyze(sub, cwd, depth+1)
+	for _, text := range texts {
+		a.savedText(text, end, depth+1)
 	}
 }
 
@@ -324,6 +352,9 @@ func (a *spAnalyzer) command(cmd *shCmd, cwd *string, depth int) {
 	}
 	// Taking a whole directory away takes the protected files in it.
 	for _, arg := range treeArgs(base, args) {
+		if a.saved && strings.ContainsAny(arg, "*?[{") {
+			continue
+		}
 		if p := a.roots.heldBy(absPath(a.expandVars(arg), dir, a.home), a.dotGlobs()); p != "" {
 			a.hit("runs %s on %s, which holds %s", base, arg, a.describe(p))
 			return
@@ -653,7 +684,7 @@ func (a *spAnalyzer) protectedArg(arg, cwd string) (string, bool) {
 		}
 		// The shell expands globs and brace lists before the command
 		// runs: `rm ~/.pilot*/policy.yaml` never names the directory.
-		if strings.ContainsAny(p, "*?[{") {
+		if !a.saved && strings.ContainsAny(p, "*?[{") {
 			m, unchecked := a.roots.patternHit(p, a.dotGlobs())
 			if unchecked {
 				m = p

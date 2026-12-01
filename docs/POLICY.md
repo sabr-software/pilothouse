@@ -654,6 +654,18 @@ miserable. The exception is a line that feeds text to an interpreter —
 follow the code and instead scans the whole line, quoted or not, for an
 admin invocation or a protected path.
 
+**Files saved with `cat` or `tee`.** A here-document that `cat` or `tee`
+only writes to a file (`cat > src/a.test.ts <<'EOF' … EOF`, the way agents
+often create files) is text the call doesn't run. Its lines are checked one
+at a time, so that an apostrophe in a comment can't join the lines after it
+into one long "argument", and wildcards in it are not expanded: source code
+is full of `{ }` and `*`. An admin command or protected path written out on a
+line is still a question ("this saves text with a line that runs `pilothouse
+approve`"), in case the file is run later. A wildcard that only names a
+protected file once expanded (`rm ~/.pilot*/policy.yaml`) is not, in a saved
+file. A here-document fed to anything else (`bash <<EOF`, `cat <<EOF | sh`,
+`cat <<EOF` to the terminal, `tee >(sh)`) is read as commands, as before.
+
 What it does not catch (and why the socket check exists): commands assembled
 at run time (`a=ask; ${a}gate approve`, `printf` tricks), a copied or renamed
 binary, scripts in files (`bash ./x.sh`), interpreter code that builds paths
