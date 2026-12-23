@@ -623,7 +623,8 @@ simple command actually runs. It sees through:
   `eval "…"`, `find -exec …`, `pilothouse run -- …`;
 - writes: redirections (`>`, `>>`, `>|`, `&>`, `2>`, `>&`), and any command
   that is not a known read-only tool (`cat`, `less`, `grep`, `ls`, `sed`
-  without `-i`, `sort` without `-o`, `find` without `-delete/-exec`, …)
+  without `-i`, `sort` without `-o`, `find` without `-delete/-exec`,
+  `git log|show|diff|add|commit`, …)
   given a protected path — including `cp`, `mv`, `rm`, `tee`, `ln`,
   `chmod`, `dd of=`, `sqlite3`, editors, and `curl --unix-socket` to the
   Pilothouse socket. `cd` earlier in the line is followed (so are `env -C`
@@ -653,6 +654,24 @@ miserable. The exception is a line that feeds text to an interpreter —
 `source`, a computed command such as `$CMD approve` — where Pilothouse cannot
 follow the code and instead scans the whole line, quoted or not, for an
 admin invocation or a protected path.
+
+**Here-documents that no shell runs.** A file saved with `cat` or `tee`
+(`cat > src/a.test.ts <<'EOF' … EOF`), a script for `python3 - <<'EOF'` and a
+commit message are text, not shell commands. Their lines are checked one at a
+time, so that an apostrophe in a comment can't join the lines after it into
+one long "argument", and wildcards in them are not expanded: source code is
+full of `{ }` and `*`. An admin command or protected path written out on a
+line is still a question ("this saves text with a line that runs `pilothouse
+approve`"), in case the file is run later. A wildcard that only names a
+protected file once expanded (`rm ~/.pilot*/policy.yaml`) is not. If anything
+on the line may run text as shell commands (`bash <<EOF`, `cat <<EOF | sh`,
+`eval`, `ssh`, `tee >(sh)`, a computed program given the text, such as `$SHELL <<EOF`), a
+here-document that isn't only saved to a file is read as commands.
+
+**Quoted wildcards.** The shell passes a quoted word on as written, so
+`node -e '…{a, b}…'` and `sed 's/x.*/y/'` are not patterns. Programs that
+expand patterns themselves (`git`, `rsync`, `scp`, `tar`, `zip`, …) are
+checked as if the word were not quoted.
 
 What it does not catch (and why the socket check exists): commands assembled
 at run time (`a=ask; ${a}gate approve`, `printf` tricks), a copied or renamed

@@ -38,6 +38,11 @@ type shRedir struct {
 	// expands it (the delimiter was not quoted).
 	body    string
 	expands bool
+	// Where the body is in the parsed string, and whether its delimiter
+	// line was found.
+	start, end int
+	closed     bool
+	fd         string // the digits before the operator ("2>"), if any
 }
 
 // shParse is a parsed command line.
@@ -65,6 +70,7 @@ func parseShellMode(s string, heredocs bool) shParse {
 		vars    bool // the current word expands a parameter
 		glob    bool // the current word has an unquoted glob, brace or leading ~
 		pending string
+		fd      string // descriptor digits before the pending operator
 		// lineStart is the index in out.cmds of the first command that
 		// started on the current line: its here-documents follow the line.
 		lineStart int
@@ -83,7 +89,8 @@ func parseShellMode(s string, heredocs bool) shParse {
 			vars = false
 		}
 		if pending != "" {
-			r := shRedir{op: pending, target: w, glob: wasGlob}
+			r := shRedir{op: pending, target: w, glob: wasGlob, fd: fd}
+			fd = ""
 			if pending == "<<" || pending == "<<-" {
 				r.expands = !wasQuoted
 			}
@@ -161,12 +168,15 @@ func parseShellMode(s string, heredocs bool) shParse {
 			inWord = true
 			i = e + 1
 		case c == '<' || c == '>':
+			digits := ""
 			if inWord && !quoted && isDigits(word.String()) {
+				digits = word.String()
 				word.Reset() // "2>": the digits name a file descriptor
 				inWord = false
 			} else {
 				flush()
 			}
+			fd = digits
 			op := readRedirOp(s, i)
 			pending = op
 			i += len(op)
@@ -174,11 +184,11 @@ func parseShellMode(s string, heredocs bool) shParse {
 			switch {
 			case strings.HasPrefix(s[i:], "&>>"):
 				flush()
-				pending = "&>>"
+				pending, fd = "&>>", ""
 				i += 3
 			case strings.HasPrefix(s[i:], "&>"):
 				flush()
-				pending = "&>"
+				pending, fd = "&>", ""
 				i += 2
 			case strings.HasPrefix(s[i:], "&&"):
 				end(false)
@@ -251,21 +261,24 @@ func readHeredocs(s string, i int, cmds []shCmd, out *shParse) int {
 	for c := range cmds {
 		for r := range cmds[c].redirs {
 			rd := &cmds[c].redirs[r]
-			if (rd.op != "<<" && rd.op != "<<-") || rd.body != "" {
+			if (rd.op != "<<" && rd.op != "<<-") || rd.body != "" || rd.closed {
 				continue
 			}
 			var body strings.Builder
+			rd.start = i
 			for i < len(s) {
 				line, next := s[i:], len(s)
 				if j := strings.IndexByte(s[i:], '\n'); j >= 0 {
 					line, next = s[i:i+j], i+j+1
 				}
+				at := i
 				i = next
 				check := strings.TrimSuffix(line, "\r")
 				if rd.op == "<<-" {
 					check = strings.TrimLeft(check, "\t")
 				}
 				if check == rd.target {
+					rd.end, rd.closed = at, true
 					break
 				}
 				body.WriteString(line)
