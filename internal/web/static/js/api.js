@@ -1,7 +1,8 @@
 // Device API client and the live state store (snapshot + SSE).
 //
 // Exported API (stable; workstream I builds on it):
-//   api(method, path, body?)      JSON fetch; throws ApiError {status, code, message}
+//   api(method, path, body?, ms?) JSON fetch; throws ApiError {status, code, message};
+//                                 no answer within ms counts as a network failure
 //   signed(path, action, target, payload)  signed v2 action (keystore.js); resolves to
 //                                 the response JSON (null on 204), throws ApiError
 //   store                         live state: me, seq, machine, machines (linked machines,
@@ -35,7 +36,7 @@ export async function signed(path, action, target, payload) {
     : d.error || (res.status === 0 ? 'Can’t reach your computer.' : 'Request failed'));
 }
 
-export async function api(method, path, body) {
+export async function api(method, path, body, ms) {
   const opts = { method, credentials: 'same-origin', headers: {} };
   if (method !== 'GET' && method !== 'HEAD') opts.headers['X-Pilothouse'] = '1';
   if (body !== undefined) {
@@ -43,10 +44,18 @@ export async function api(method, path, body) {
     opts.body = JSON.stringify(body);
   }
   let res;
+  let timer;
+  if (ms) {
+    const stop = new AbortController();
+    opts.signal = stop.signal;
+    timer = setTimeout(() => stop.abort(), ms);
+  }
   try {
     res = await fetch(path, opts);
   } catch {
     throw new ApiError(0, 'network', 'Can’t reach your computer.');
+  } finally {
+    clearTimeout(timer);
   }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));

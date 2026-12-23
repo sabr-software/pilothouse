@@ -757,7 +757,7 @@ a.row:hover, button.row:hover { background: color-mix(in srgb, var(--surface-2) 
 .empty .halo { width: 72px; height: 72px; margin: 0 auto 16px; border-radius: 22px; display: grid; place-items: center; background: var(--brand-soft); color: var(--allow-text); }
 .empty .halo .mark { width: 42px; height: 42px; }
 .empty .halo svg.ic { width: 32px; height: 32px; }
-.empty h2 { margin: 0 0 6px; font-size: var(--fs-xl); letter-spacing: -0.015em; }
+.empty h2, .reach h1 { margin: 0 0 6px; font-size: var(--fs-xl); letter-spacing: -0.015em; }
 .empty p { margin: 0 auto; max-width: 340px; color: var(--text-2); }
 .empty .hint { margin-top: 14px; font-size: 13.5px; color: var(--text-3); }
 .empty .teach { display: grid; gap: 8px; max-width: 380px; margin: 18px auto 0; text-align: left; }
@@ -923,6 +923,9 @@ a.setting:hover, button.setting:hover { background: color-mix(in srgb, var(--sur
 
 /* ---------- Pair ---------- */
 .pair { min-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 56px); display: flex; flex-direction: column; justify-content: center; max-width: 420px; margin: 0 auto; }
+.reach { gap: 16px; }
+.reach .teach { list-style: disc; padding-left: 20px; }
+.reach .teach li { display: list-item; }
 .pair-hero { text-align: center; margin-bottom: 26px; }
 .pair-hero .appicon { width: 84px; height: 84px; margin: 0 auto 18px; border-radius: 22px; box-shadow: 0 16px 36px -14px rgba(7, 24, 44, 0.55), 0 0 0 0.5px var(--border-strong); }
 .pair-hero h1 { margin: 0; font-size: var(--fs-3xl); letter-spacing: -0.025em; line-height: 1.15; }

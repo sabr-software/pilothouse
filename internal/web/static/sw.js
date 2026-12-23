@@ -16,7 +16,7 @@
 
 importScripts('/js/keystore.js');
 
-const CACHE = 'pilothouse-shell-v7';
+const CACHE = 'pilothouse-shell-v8';
 // Every file the app needs offline. internal/web's tests check that this
 // list matches the embedded js/ and css/ files.
 const SHELL = [
@@ -38,6 +38,7 @@ const SHELL = [
   '/js/panes.js',
   '/js/passkey.js',
   '/js/push.js',
+  '/js/reach.js',
   '/js/scan.js',
   '/js/ui.js',
   '/js/views/insights.js',
@@ -74,32 +75,66 @@ self.addEventListener('activate', (e) => {
 });
 
 // Network first (the daemon is on loopback or the tailnet, so it's fast and
-// always the freshest), falling back to the cached shell when offline. The
-// API is never cached.
+// always the freshest), falling back to the saved shell. The API is never
+// cached. Falling back can't wait for an error: with Tailscale off on the
+// computer nothing ever answers, and the app would be a blank page until the
+// connection times out, a minute or more later.
+const SLOW_MS = 3000;
+// The files of one page load come in waves (a module, then its imports).
+// Once one has waited in vain the next ones don't, until something answers.
+let slowUntil = 0;
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
-  e.respondWith((async () => {
-    try {
-      const res = await fetch(req);
-      if (res.ok && SHELL.includes(url.pathname)) {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-      }
-      return res;
-    } catch (err) {
-      const cache = await caches.open(CACHE);
-      const hit = await cache.match(req, { ignoreSearch: true });
-      if (hit) return hit;
-      if (req.mode === 'navigate') {
-        const shell = await cache.match('/');
-        if (shell) return shell;
-      }
-      throw err;
-    }
-  })());
+  const answer = { late: false };
+  const net = fetch(req).then((res) => {
+    if (res.status < 500) slowUntil = 0;
+    if (!res.ok || !SHELL.includes(url.pathname)) return res;
+    return keep(req, res, answer);
+  });
+  e.respondWith(shellAnswer(req, net, answer));
+  e.waitUntil(net.catch(() => {}));
 });
+
+/**
+ * Saves a fresh copy. When the page already got the saved one because this
+ * took too long, and they differ, the page is told it runs old code.
+ */
+async function keep(req, res, answer) {
+  const copy = res.clone();
+  try {
+    const cache = await caches.open(CACHE);
+    const old = answer.late ? await cache.match(req, { ignoreSearch: true }) : null;
+    const changed = old && old.headers.get('ETag') !== copy.headers.get('ETag');
+    await cache.put(req, copy);
+    if (changed) for (const c of await self.clients.matchAll({ type: 'window' })) c.postMessage({ type: 'stale' });
+  } catch { /* no room: the network answer still counts */ }
+  return res;
+}
+
+async function shellAnswer(req, net, answer) {
+  let res = null;
+  let failed = null;
+  const wait = Date.now() < slowUntil ? 0 : SLOW_MS;
+  try {
+    res = await Promise.race([net, new Promise((r) => setTimeout(r, wait, null))]);
+  } catch (err) {
+    failed = err;
+  }
+  // 5xx: Tailscale Serve answers for a daemon that isn't running.
+  if (res && res.status < 500) return res;
+  if (!res && !failed) {
+    slowUntil = Date.now() + SLOW_MS;
+    answer.late = true;
+  }
+  const cache = await caches.open(CACHE);
+  const hit = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' && await cache.match('/'));
+  if (hit) return hit;
+  if (failed) throw failed;
+  return res || net;
+}
 
 // ---------- Push ----------
 

@@ -3,7 +3,7 @@
 // A view is a function returning {el, update?(kind), destroy?()}; update
 // runs once per frame after store changes (kind 'data' or 'conn').
 
-import { h, fill } from './dom.js';
+import { fill } from './dom.js';
 import { api, store, subscribe, resync, connect } from './api.js';
 import { mountShell, chrome, refreshChrome, setNavigator, toast, onLayout, attention } from './ui.js';
 import { syncPush } from './push.js';
@@ -19,6 +19,7 @@ import { insightsView } from './views/insights.js';
 import { rulesView } from './views/rules.js';
 import { settingsView } from './views/settings.js';
 import { pairView } from './views/pair.js';
+import { reachScreen, unreachable } from './reach.js';
 
 const root = document.getElementById('app');
 let main = null;
@@ -107,6 +108,7 @@ function registerSW() {
       if (to) navigate(to);
     }
     if (e.data && e.data.type === 'decided') toast(e.data.text, e.data.ok ? 'ok' : 'bad');
+    if (e.data && e.data.type === 'stale') promptReload('The app was updated. Reload to use it.');
   });
 }
 
@@ -191,6 +193,10 @@ addEventListener('pilothouse:nokey', (e) => {
   keyKnown(store.keyMismatch || !!(e.detail && e.detail.mismatch), true);
 });
 
+function promptReload(text) {
+  toast(text, '', { action: { label: 'Reload', run: () => location.reload() }, ms: 10 * 60000 });
+}
+
 // The daemon upgrades behind an app that stays open for days. On resume,
 // and when the live stream reconnects (the daemon restarted), compare the
 // version this page's code came from with the one the server now reports.
@@ -201,10 +207,7 @@ async function checkVersion() {
     const me = await api('GET', '/api/me');
     if (me.version && me.version !== loadedVersion && me.version !== promptedVersion) {
       promptedVersion = me.version;
-      toast(`Pilothouse ${me.version} is on your computer. Reload to use it.`, '', {
-        action: { label: 'Reload', run: () => location.reload() },
-        ms: 10 * 60000,
-      });
+      promptReload(`Pilothouse ${me.version} is on your computer. Reload to use it.`);
     }
   } catch { /* offline: the reconnect path handles it */ }
 }
@@ -231,34 +234,77 @@ async function boot() {
     showPair(code, path === '/login' ? 'login' : 'pair');
     return;
   }
-  let me;
-  try {
-    me = await api('GET', '/api/me');
-  } catch (e) {
-    if (e.status === 401) {
-      history.replaceState(null, '', '/pair');
-      showPair('', 'pair');
-      return;
-    }
-    main = main || mountShell(root);
-    chrome({ tab: null, chrome: false });
-    fill(main, errorScreen(e));
+  const me = await reach();
+  if (!me) {
+    history.replaceState(null, '', '/pair');
+    showPair('', 'pair');
     return;
   }
   startApp(me, path === '/login' ? '/' : path + location.hash);
 }
 
-function errorScreen(e) {
-  // Network failures already say "Can’t reach your computer"; don't repeat
-  // the heading in the body.
-  const body = e && e.message && e.code !== 'network'
-    ? e.message
-    : 'The Pilothouse daemon isn’t answering. Check that it’s running on your computer (pilothouse start), then try again.';
-  return h('div', { class: 'view pair' },
-    h('div', { class: 'empty' },
-      h('h2', null, 'Can’t reach your computer'),
-      h('p', null, body)),
-    h('button', { class: 'btn primary block', type: 'button', onclick: () => location.reload() }, 'Try again'));
+const ANSWER_MS = 6000; // how long a try goes on before the message shows
+const RETRY_MS = 5000;
+const GIVE_UP_MS = 30000;
+
+/**
+ * Asks the computer who this device is, for as long as it takes, showing
+ * what may be wrong meanwhile. Resolves to null when it isn't paired. A slow
+ * try goes on while newer ones start: on a bad connection its answer may
+ * still be the first to arrive.
+ */
+function reach() {
+  return new Promise((resolve) => {
+    let screen = null;
+    let timer = 0;
+    let latest = 0;
+    let done = false;
+    const answered = (me) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      // The page may be the saved copy of an older version: load it again
+      // now that the computer answers.
+      if (screen && me && firstReload()) location.reload();
+      else resolve(me);
+    };
+    const problem = (e) => {
+      clearTimeout(timer);
+      if (!screen) {
+        main = main || mountShell(root);
+        chrome({ tab: null, chrome: false });
+        screen = reachScreen(attempt);
+        fill(main, screen.el);
+      }
+      screen.show(e);
+      if (unreachable(e)) timer = setTimeout(attempt, RETRY_MS);
+    };
+    function attempt() {
+      if (done) return;
+      const n = ++latest;
+      if (screen) screen.trying();
+      clearTimeout(timer);
+      timer = setTimeout(() => problem({ code: 'network' }), ANSWER_MS);
+      api('GET', '/api/me', undefined, GIVE_UP_MS).then(answered, (e) => {
+        if (e.status === 401) answered(null);
+        else if (!done && n === latest) problem(e);
+      });
+    }
+    addEventListener('online', attempt);
+    attempt();
+  });
+}
+
+/** False when this already reloaded in the last minute: a slow connection mustn't loop. */
+function firstReload() {
+  try {
+    const last = Number(sessionStorage.getItem('pilothouse-reach')) || 0;
+    if (Date.now() - last < 60000) return false;
+    sessionStorage.setItem('pilothouse-reach', String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 boot();
