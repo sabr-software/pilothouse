@@ -14,6 +14,9 @@
 //
 // Signed message (internal/web/decide.go, CanonicalDecision):
 //   pilothouse-decide:v1\n{id}\n{behavior}\n{scope}\n{ts}\n{nonce}
+// A decision with a message goes through /respond, which signs the message
+// too (internal/web/signed.go, CanonicalAction):
+//   pilothouse-action:v2\ndecide\n{id}\n{b64url(sha256(payload))}\n{ts}\n{nonce}
 // ECDSA P-256 SHA-256, P1363 signature, base64url.
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -59,16 +62,28 @@ async function load() {
   return { ...st, key, auth: { ...hdr, Cookie: st.cookie } };
 }
 
-async function sign(key, id, behavior, scope, ts, nonce) {
-  const msg = ['pilothouse-decide:v1', id, behavior, scope, String(ts), nonce].join('\n');
-  return b64(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(msg)));
+async function sign(key, lines) {
+  return b64(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(lines.join('\n'))));
+}
+
+/** A signed answer: {path, body}. signedAs is the behavior in the signature (another one makes it bad). */
+async function signedAnswer(key, id, { behavior, scope, message }, ts, signedAs = behavior) {
+  const nonce = newNonce();
+  if (!message) {
+    const sig = await sign(key, ['pilothouse-decide:v1', id, signedAs, scope, String(ts), nonce]);
+    return { path: 'decide', body: { behavior, scope, ts, nonce, sig } };
+  }
+  const text = (b) => JSON.stringify({ behavior: b, scope, message });
+  const hash = b64(await subtle.digest('SHA-256', new TextEncoder().encode(text(signedAs))));
+  const sig = await sign(key, ['pilothouse-action:v2', 'decide', id, hash, String(ts), nonce]);
+  return { path: 'respond', body: { payload: text(behavior), ts, nonce, sig } };
 }
 
 const newNonce = () => b64(crypto.getRandomValues(new Uint8Array(16)));
 
-async function post(st, id, payload) {
-  const res = await fetch(`${base}/api/requests/${id}/decide`, {
-    method: 'POST', headers: st.auth, body: JSON.stringify(payload),
+async function post(st, id, answer) {
+  const res = await fetch(`${base}/api/requests/${id}/${answer.path}`, {
+    method: 'POST', headers: st.auth, body: JSON.stringify(answer.body),
   });
   const b = await body(res);
   return { status: res.status, code: typeof b === 'object' ? b.code : undefined, body: b };
@@ -92,37 +107,24 @@ async function decide(behavior, scope = 'once', message = '', timeoutS = '30') {
   }
   const out = { request: { id: req.id, agent: req.agent, tool: req.tool, summary: req.summary, route: req.route } };
 
+  const say = { behavior, scope, message };
   // 1. bad signature (signed for the other behavior) must be refused
-  {
-    const ts = Date.now(), nonce = newNonce();
-    const other = behavior === 'allow' ? 'deny' : 'allow';
-    const sig = await sign(st.key, req.id, other, scope, ts, nonce);
-    const r = await post(st, req.id, { behavior, scope, message, ts, nonce, sig });
-    out.badsig = { status: r.status, code: r.code };
-  }
+  const other = behavior === 'allow' ? 'deny' : 'allow';
+  const r0 = await post(st, req.id, await signedAnswer(st.key, req.id, say, Date.now(), other));
+  out.badsig = { status: r0.status, code: r0.code };
   // 2. stale timestamp (10 minutes old) must be refused
-  {
-    const ts = Date.now() - 600_000, nonce = newNonce();
-    const sig = await sign(st.key, req.id, behavior, scope, ts, nonce);
-    const r = await post(st, req.id, { behavior, scope, message, ts, nonce, sig });
-    out.stale = { status: r.status, code: r.code };
-  }
+  const r1 = await post(st, req.id, await signedAnswer(st.key, req.id, say, Date.now() - 600_000));
+  out.stale = { status: r1.status, code: r1.code };
   // 3. the real decision
-  const ts = Date.now(), nonce = newNonce();
-  const sig = await sign(st.key, req.id, behavior, scope, ts, nonce);
-  const payload = { behavior, scope, message, ts, nonce, sig };
-  const d = await post(st, req.id, payload);
+  const real = await signedAnswer(st.key, req.id, say, Date.now());
+  const d = await post(st, req.id, real);
   out.decide = { status: d.status, code: d.code, req_status: d.body && d.body.status, by: d.body && d.body.decision && d.body.decision.by };
   // 4. replay of the exact signed body
-  const r2 = await post(st, req.id, payload);
+  const r2 = await post(st, req.id, real);
   out.replay = { status: r2.status, code: r2.code };
   // 5. a fresh, validly signed second answer loses (first answer wins)
-  {
-    const ts2 = Date.now(), n2 = newNonce();
-    const sig2 = await sign(st.key, req.id, behavior, scope, ts2, n2);
-    const r = await post(st, req.id, { behavior, scope, message, ts: ts2, nonce: n2, sig: sig2 });
-    out.second = { status: r.status, code: r.code };
-  }
+  const r3 = await post(st, req.id, await signedAnswer(st.key, req.id, say, Date.now()));
+  out.second = { status: r3.status, code: r3.code };
   console.log(JSON.stringify(out));
   process.exit(d.status === 200 ? 0 : 1);
 }

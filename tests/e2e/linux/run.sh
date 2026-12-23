@@ -579,6 +579,9 @@ wait "$BG_PID"
 o2=$(cat "$WORK/held2.out")
 echo "    | hook out: $o2"
 expect_eq "phone saw codex request" "$(echo "$ph2" | jq -r .request.agent)" codex
+expect_eq "decide with a message" "$(echo "$ph2" | jq -r .decide.status)" 200
+expect_eq "bad signature, with a message" "$(echo "$ph2" | jq -r '"\(.badsig.status)/\(.badsig.code)"')" "403/bad_signature"
+expect_eq "replay, with a message" "$(echo "$ph2" | jq -r '"\(.replay.status)/\(.replay.code)"')" "403/replayed"
 expect_eq "codex permission deny (exit 2)" "$(cat "$WORK/held2.rc")" 2
 expect_match "codex message on stderr" "$(cat "$WORK/held2.err")" "use the lockfile"
 end
