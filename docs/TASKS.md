@@ -20,7 +20,7 @@ pilothouse task new "add a --json flag to the export command"
 pilothouse task new --agent codex --base main -a "fix the flaky login test"
 pilothouse task new --agent opencode "update the README"
 pilothouse task ls                 # open tasks; --all includes finished ones
-pilothouse task diff <task>        # committed, uncommitted and new files; --stat
+pilothouse task diff <task>        # committed, uncommitted and new files, in your $PAGER; --stat
 pilothouse task done <task> --pr   # push and open a PR with gh, remove the worktree
 pilothouse task abandon <task>     # remove the worktree and delete the branch
 ```

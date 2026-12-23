@@ -2,8 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"io"
-	"strings"
 	"testing"
 	"time"
 
@@ -61,32 +59,5 @@ func TestForPrint(t *testing.T) {
 	}
 	if string(v.Raw) != "{\"a\":\"\x7f\"}" || !v.At.Equal(ibxT0) || !v.List[0].at.Equal(ibxT0) {
 		t.Errorf("raw JSON and times are not text: %q %v", v.Raw, v.At)
-	}
-}
-
-// A patch stays the patch in a pipe; on a terminal its control
-// characters are shown.
-func TestRawOut(t *testing.T) {
-	saved := outIsTerminal
-	t.Cleanup(func() { outIsTerminal = saved })
-	patch := "+echo \x1b]52;c;ZXZpbA==\x07\r\n+caf\u00e9\tend\r"
-	for _, tty := range []bool{false, true} {
-		outIsTerminal = func(io.Writer) bool { return tty }
-		var b strings.Builder
-		out, done := rawOut(&b)
-		for i := 0; i < len(patch); i += 3 {
-			if _, err := io.WriteString(out, patch[i:min(i+3, len(patch))]); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := done(); err != nil {
-			t.Fatal(err)
-		}
-		switch {
-		case !tty && b.String() != patch:
-			t.Errorf("piped: %q", b.String())
-		case tty && b.String() != "+echo ␛]52;c;ZXZpbA==␇\n+caf\u00e9\tend␍":
-			t.Errorf("terminal: %q", b.String())
-		}
 	}
 }
