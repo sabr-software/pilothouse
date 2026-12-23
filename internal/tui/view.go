@@ -7,6 +7,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/sabr-software/pilothouse/internal/api"
 )
@@ -488,6 +489,26 @@ func (m *Model) viewFlash(w int) string {
 }
 
 type keyHint struct{ key, desc string }
+
+// inputView is the text field. Without colours its cursor, which is drawn in
+// reverse video, can't be seen, so a "_" is put in the text at the cursor.
+// It goes into a copy of the field, which keeps scrolling, padding and the
+// placeholder as they are.
+func (m *Model) inputView() string {
+	if m.st.r.ColorProfile() != termenv.Ascii {
+		return m.input.View()
+	}
+	in, val, pos := m.input, []rune(m.input.Value()), m.input.Position()
+	if len(val) == 0 {
+		in.Placeholder = "_" + in.Placeholder
+		return in.View()
+	}
+	in.CharLimit = 0 // the "_" must not push out the last character
+	in.SetValue(string(val[:pos]) + "_" + string(val[pos:]))
+	in.SetCursor(pos + 1) // scrolls until the "_" itself is in view
+	in.SetCursor(pos)
+	return in.View()
+}
 
 func (m *Model) viewFooter(w int) string {
 	if m.typing() {

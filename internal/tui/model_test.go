@@ -339,6 +339,7 @@ func TestGoldenOtherScreens(t *testing.T) {
 	press(m, "esc")
 
 	press(m, "n")
+	golden(t, "deny_empty_100x30", m.View())
 	for _, r := range "use a PR" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
@@ -784,5 +785,50 @@ func TestParseBackground(t *testing.T) {
 	t.Setenv("COLORFGBG", "15;0")
 	if !darkBackground(os.Stdin, os.Stdout, time.Millisecond) {
 		t.Error("COLORFGBG 15;0 is a dark background")
+	}
+}
+
+// Under NO_COLOR the cursor is a "_" that stays on screen, with the key
+// hints, however long the text is and wherever the cursor is.
+func TestInputCursorWithoutColour(t *testing.T) {
+	m, _ := loaded(t, 100, 30)
+	press(m, "n")
+	footer := func() string {
+		lines := strings.Split(m.View(), "\n")
+		return lines[len(lines)-1]
+	}
+	check := func(when, want string) {
+		t.Helper()
+		got := footer()
+		if !strings.Contains(got, want) || !strings.HasSuffix(strings.TrimRight(got, " "), "enter send · esc cancel") {
+			t.Errorf("%s: footer = %q, want %q and the key hints", when, got, want)
+		}
+		if w := lipgloss.Width(got); w > 100 {
+			t.Errorf("%s: footer is %d columns wide", when, w)
+		}
+	}
+	check("empty", "reason: _reason shown to the agent")
+	typeText := func(s string) {
+		for _, r := range s {
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	typeText("use a PR")
+	check("typed", "use a PR_ ")
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	check("moved back", "use a _PR ")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnd})
+	typeText(strings.Repeat(" and explain why", 40)) // stops at the limit
+	n := len([]rune(m.input.Value()))
+	if n != m.input.CharLimit {
+		t.Fatalf("typed %d characters, limit %d", n, m.input.CharLimit)
+	}
+	tail := m.input.Value()[n-10:]
+	check("longer than the field", tail+"_")
+	m.Update(tea.KeyMsg{Type: tea.KeyHome})
+	check("back at the start", "reason: _use a PR and")
+	if got := len([]rune(m.input.Value())); got != n {
+		t.Errorf("drawing changed the text: %d characters, want %d", got, n)
 	}
 }

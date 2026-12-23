@@ -426,7 +426,7 @@ func (m *Model) inputFooter(w int) string {
 	}
 	t := m.st.dim.Render(tail)
 	m.input.Width = max(10, w-lipgloss.Width(label)-lipgloss.Width(t)-2)
-	return fit(label+m.input.View()+t, w)
+	return fit(label+m.inputView()+t, w)
 }
 
 // askHints are the footer keys of the answer panel and plan view.
