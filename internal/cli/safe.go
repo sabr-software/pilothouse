@@ -94,14 +94,3 @@ var outIsTerminal = func(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	return ok && term.IsTerminal(int(f.Fd()))
 }
-
-// rawOut is for output that is data when piped and text when read: a
-// patch must stay byte for byte the patch, but on a terminal the control
-// characters in it are shown. Call done when everything is written.
-func rawOut(w io.Writer) (out io.Writer, done func() error) {
-	if !outIsTerminal(w) {
-		return w, func() error { return nil }
-	}
-	sw := termsafe.NewWriter(w)
-	return sw, sw.Flush
-}

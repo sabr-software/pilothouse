@@ -389,13 +389,9 @@ func newTaskDiffCmd() *cobra.Command {
 		Short: "Show what a task changed relative to its base (committed and uncommitted)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// The patch quotes whatever the agent wrote to its files.
-			out, done := rawOut(cmd.OutOrStdout())
-			if err := newTaskManager(cmd).Diff(cmd.Context(), args[0], stat, out); err != nil {
-				_ = done()
-				return err
-			}
-			return done()
+			return paged(cmd.OutOrStdout(), func(w io.Writer) error {
+				return newTaskManager(cmd).Diff(cmd.Context(), args[0], stat, w)
+			})
 		},
 	}
 	cmd.Flags().BoolVar(&stat, "stat", false, "show a diffstat instead of the patch")
