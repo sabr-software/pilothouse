@@ -216,11 +216,11 @@ check('a card’s rule link encodes the rule’s name', ruleHref === '/rules#rul
 const swOK = await page.evaluate(async () => {
   const reg = await navigator.serviceWorker.ready;
   const keys = await caches.keys();
-  const c = await caches.open('pilothouse-shell-v8');
+  const c = await caches.open('pilothouse-shell-v9');
   const n = (await c.keys()).length;
   return { active: !!reg.active, keys, n };
 });
-check('service worker: active, shell precached', swOK.active && swOK.keys.includes('pilothouse-shell-v8') && swOK.n >= 30, JSON.stringify(swOK));
+check('service worker: active, shell precached', swOK.active && swOK.keys.includes('pilothouse-shell-v9') && swOK.n >= 30, JSON.stringify(swOK));
 const ctx = browser.defaultBrowserContext();
 await ctx.overridePermissions(demo.base, ['notifications']);
 const cdp = await page.createCDPSession();

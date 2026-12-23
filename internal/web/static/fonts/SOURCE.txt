@@ -1,0 +1,5 @@
+IBM Plex, Copyright IBM Corp., SIL Open Font License 1.1 (LICENSE).
+Unmodified files from npm, renamed:
+  plex-sans-*    @fontsource-variable/ibm-plex-sans 5.3.1 (variable, weights 100-700)
+  plex-serif-*   @fontsource/ibm-plex-serif 5.3.1
+  plex-mono-*    @fontsource/ibm-plex-mono 5.3.2

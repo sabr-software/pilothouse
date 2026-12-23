@@ -1,6 +1,6 @@
 /*
- * Pilothouse web app — design system and shell. One stylesheet, no inline
- * styles, no network fonts (strict CSP: 'self' only).
+ * Pilothouse web app — design system and shell. No inline styles, and no
+ * fonts from other sites (strict CSP: 'self' only): IBM Plex is in fonts.css.
  *
  * Tokens (use these in css/views.css too):
  *   surfaces   --bg --surface --surface-2 --surface-3 --raised --border --border-strong
@@ -9,7 +9,7 @@
  *   agents     --claude --codex --opencode --grok --generic; set --agent on an element and use
  *              --agent-ink (text) / --agent-soft (background)
  *   code       --code-bg --code-text --code-dim --code-border, --hl-* (syntax), --diff-*
- *   type       --fs-xs … --fs-3xl, --font, --mono
+ *   type       --fs-xs … --fs-3xl, --font, --serif, --mono (--mono-term in the live terminal)
  *   space      --s1 (4px) … --s8 (32px); radius --r-sm --r --r-lg --r-pill
  *   motion     --ease, --dur-1 (120ms) --dur-2 (200ms) --dur-3 (320ms); all motion
  *              collapses under prefers-reduced-motion
@@ -21,9 +21,12 @@
 
 :root {
   color-scheme: light;
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
-  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Mono", "JetBrains Mono", "Roboto Mono", Consolas, monospace;
+  --font: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: var(--font);
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Mono", "JetBrains Mono", "Roboto Mono", Consolas, monospace;
+  /* The live terminal measures its cells before a web font arrives, and
+     agents draw boxes in it: it keeps the device's own monospace. */
+  --mono-term: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Mono", "JetBrains Mono", "Roboto Mono", Consolas, monospace;
 
   --fs-xs: 13px; --fs-sm: 14px; --fs-base: 15px; --fs-md: 16px; --fs-lg: 17px; --fs-xl: 20px; --fs-2xl: 24px; --fs-3xl: 30px;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px; --s8: 32px;
@@ -1190,7 +1193,7 @@ dialog::backdrop { background: var(--scrim); }
    Warm paper and ink for light, a warm night for dark. Later blocks with
    the same selectors win, so these override the tokens above. */
 :root {
-  --serif: ui-serif, "New York", Charter, "Iowan Old Style", Georgia, serif;
+  --serif: "IBM Plex Serif", ui-serif, "New York", Charter, "Iowan Old Style", Georgia, serif;
   --bg: #f4f0e8;
   --bg-glass: rgba(244, 240, 232, 0.86);
   --surface: #fffdf8;

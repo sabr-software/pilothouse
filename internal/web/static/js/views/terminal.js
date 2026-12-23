@@ -544,7 +544,7 @@ export function terminalView(id) {
     }
     if (destroyed) return;
     term = new x.Terminal({
-      fontFamily: getComputedStyle(document.body).getPropertyValue('--mono').trim() || 'ui-monospace, Menlo, monospace',
+      fontFamily: getComputedStyle(document.body).getPropertyValue('--mono-term').trim() || 'ui-monospace, Menlo, monospace',
       fontSize,
       lineHeight: 1.15,
       cursorBlink: false,

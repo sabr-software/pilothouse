@@ -16,15 +16,26 @@
 
 importScripts('/js/keystore.js');
 
-const CACHE = 'pilothouse-shell-v8';
+const CACHE = 'pilothouse-shell-v9';
 // Every file the app needs offline. internal/web's tests check that this
 // list matches the embedded js/ and css/ files.
 const SHELL = [
   '/',
+  '/css/fonts.css',
   '/css/app.css',
   '/css/views.css',
   '/css/report.css',
   '/css/decision.css',
+  '/fonts/plex-sans-latin.woff2',
+  '/fonts/plex-serif-400-latin.woff2',
+  '/fonts/plex-serif-500-latin.woff2',
+  '/fonts/plex-serif-600-latin.woff2',
+  '/fonts/plex-serif-400i-latin.woff2',
+  '/fonts/plex-serif-500i-latin.woff2',
+  '/fonts/plex-mono-400-latin.woff2',
+  '/fonts/plex-mono-500-latin.woff2',
+  '/fonts/plex-mono-600-latin.woff2',
+  '/fonts/plex-mono-700-latin.woff2',
   '/js/theme.js',
   '/js/keystore.js',
   '/js/app.js',
@@ -88,6 +99,12 @@ self.addEventListener('fetch', (e) => {
   const req = e.request;
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/fonts/')) {
+    // A font never changes under its name. The browser keeps it too, so
+    // fetching one says nothing about whether the computer answers.
+    e.respondWith(caches.open(CACHE).then((c) => c.match(req)).then((hit) => hit || fetch(req)));
+    return;
+  }
   const answer = { late: false };
   const net = fetch(req).then((res) => {
     if (res.status < 500) slowUntil = 0;

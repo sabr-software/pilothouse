@@ -94,3 +94,30 @@ func TestClientRoutesServeTheShell(t *testing.T) {
 		t.Error("index.html must load /js/theme.js synchronously in <head>")
 	}
 }
+
+// Every font the stylesheet names ships with the app, the Latin ones offline
+// too, and nothing is loaded from another site.
+func TestFontsAreServedByTheApp(t *testing.T) {
+	css, err := staticFS.ReadFile("static/css/fonts.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw, _ := staticFS.ReadFile("static/sw.js")
+	e := newEnv(t)
+	used := map[string]bool{}
+	for _, m := range regexp.MustCompile(`url\("([^"]+)"\)`).FindAllSubmatch(css, -1) {
+		p := string(m[1])
+		used[p] = true
+		w := e.do("GET", p, nil, reqOpt{})
+		if w.Code != 200 || w.Header().Get("Content-Type") != "font/woff2" || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") {
+			t.Errorf("%s: %d %v", p, w.Code, w.Header())
+		}
+		if strings.HasSuffix(p, "-latin.woff2") && !strings.Contains(string(sw), "'"+p+"'") {
+			t.Errorf("%s is not precached in sw.js SHELL", p)
+		}
+	}
+	files, err := fs.Glob(staticFS, "static/fonts/*.woff2")
+	if err != nil || len(files) == 0 || len(files) != len(used) {
+		t.Errorf("%d font files, %d used in fonts.css (%v)", len(files), len(used), err)
+	}
+}

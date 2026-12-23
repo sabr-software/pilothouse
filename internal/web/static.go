@@ -45,6 +45,8 @@ func loadStatic() (*staticFiles, error) {
 			ct = "text/javascript; charset=utf-8"
 		case ".svg":
 			ct = "image/svg+xml"
+		case ".woff2":
+			ct = "font/woff2"
 		}
 		if ct == "" {
 			ct = http.DetectContentType(b)
@@ -67,6 +69,11 @@ func (sf *staticFiles) serve(w http.ResponseWriter, r *http.Request, name string
 	h.Set("Content-Type", f.ctype)
 	h.Set("ETag", f.etag)
 	h.Set("Cache-Control", "no-cache")
+	if strings.HasPrefix(name, "/fonts/") {
+		// A font never changes under its name. Asking for it on every load
+		// would show the page in another font first.
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	if name == "/sw.js" {
 		h.Set("Service-Worker-Allowed", "/")
 	}

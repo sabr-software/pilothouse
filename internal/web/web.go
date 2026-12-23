@@ -327,6 +327,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /manifest.webmanifest", s.serveStatic)
 	mux.HandleFunc("GET /favicon.ico", s.serveStatic)
 	mux.HandleFunc("GET /css/", s.serveStatic)
+	mux.HandleFunc("GET /fonts/", s.serveStatic)
 	mux.HandleFunc("GET /js/", s.serveStatic)
 	mux.HandleFunc("GET /icons/", s.serveStatic)
 
